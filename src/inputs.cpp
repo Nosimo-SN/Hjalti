@@ -406,6 +406,47 @@ namespace Canine::Inputs
 		}).detach();
 	}
 
+	void PetByDialogue(RE::Actor* a_dog)
+	{
+		if (!a_dog) {
+			return;
+		}
+		logs::info("Commands: pet: he's petted once the dialogue has closed");
+		std::thread([dog = a_dog->GetFormID(), session = Bridge::Session()] {
+			// The line is a goodbye: the dialogue menu closes by itself. The kneel can't play under it.
+			for (int i = 0; i < 40; ++i) {
+				std::this_thread::sleep_for(500ms);
+				if (session != Bridge::Session()) {
+					return;  // loaded another save meanwhile
+				}
+				auto done = std::make_shared<std::atomic_bool>(false);
+				auto ran = std::make_shared<std::atomic_bool>(false);
+				SKSE::GetTaskInterface()->AddTask([dog, done, ran] {
+					const auto ui = RE::UI::GetSingleton();
+					if (ui && !ui->GameIsPaused() && !ui->IsMenuOpen(RE::DialogueMenu::MENU_NAME)) {
+						const auto actor = RE::TESForm::LookupByID<RE::Actor>(dog);
+						const auto player = RE::PlayerCharacter::GetSingleton();
+						if (actor && player) {
+							const char* dogName = actor->GetDisplayFullName();
+							const char* playerName = player->GetDisplayFullName();
+							PetByHotkey(actor, dogName && *dogName ? dogName : "The dog", playerName && *playerName ? playerName : "the player",
+								SnapshotSettings());
+						}
+						*done = true;
+					}
+					*ran = true;
+				});
+				for (int wait = 0; wait < 100 && !*ran; ++wait) {
+					std::this_thread::sleep_for(50ms);
+				}
+				if (*done) {
+					return;
+				}
+			}
+			logs::info("Commands: pet: not petted (a menu stayed open or the game stayed paused)");
+		}).detach();
+	}
+
 	bool FeedFromPlayer(RE::Actor* a_dog, std::string_view a_line)
 	{
 		const auto player = RE::PlayerCharacter::GetSingleton();
@@ -420,6 +461,12 @@ namespace Canine::Inputs
 		}
 		if (Within(g_lastMeal, kHandedOverGap)) {
 			logs::info("Talk to feed: food just reached him another way");
+			return false;
+		}
+		if (Actions::FoodErrand()) {
+			// 2026-11-26: "eat hewnon if you're still hungry" read as a feed while the EatCarcass action ran, and a Wolf
+			// Meat left the player's pack on top of the carcass. He's getting his own food: nothing from the pack.
+			logs::info("Talk to feed: he's off getting his own food, nothing taken from the pack");
 			return false;
 		}
 		const auto food = PickFood(player, a_line);

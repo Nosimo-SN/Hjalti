@@ -1,9 +1,9 @@
-﻿# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.21)
 # Link spdlog/fmt statically: SKSE's plugin folder has no spdlog.dll or fmt.dll, so the default
 # x64-windows triplet builds a DLL that fails to load (error 126). Must be set before project().
 set(VCPKG_TARGET_TRIPLET "x64-windows-static-md" CACHE STRING "")
-project(CanineDrives VERSION 0.26.7 LANGUAGES CXX)
+project(CanineDrives VERSION 0.26.36 LANGUAGES CXX)
 
 # SE + AE (flatrim) only; no hooks, so the trampoline patch-safety fetch is unnecessary.
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -22,8 +22,9 @@ endif()
 find_package(nlohmann_json CONFIG REQUIRED)
 
 add_commonlibsse_plugin(${PROJECT_NAME} AUTHOR "nosimo"
-    SOURCES src/plugin.cpp src/api.cpp src/actions.cpp src/senses.cpp src/barklog.cpp src/combat.cpp src/behavior.cpp src/bridge.cpp src/dreams.cpp src/drives.cpp src/gifts.cpp src/hotkey.cpp src/inputs.cpp src/mood.cpp src/progression.cpp src/runes.cpp src/settings.cpp src/sleep.cpp src/soundcues.cpp src/training.cpp src/watchdog.cpp)
+    SOURCES src/plugin.cpp src/api.cpp src/actions.cpp src/ball.cpp src/magelight.cpp src/senses.cpp src/barklog.cpp src/combat.cpp src/compat.cpp src/errand.cpp src/sphere.cpp src/behavior.cpp src/bridge.cpp src/dreams.cpp src/drives.cpp src/gifts.cpp src/hotkey.cpp src/inputs.cpp src/mood.cpp src/progression.cpp src/runes.cpp src/runoff.cpp src/settings.cpp src/settingspage.cpp src/sleep.cpp src/soundcues.cpp src/stink.cpp src/training.cpp src/watchdog.cpp)
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_23)
+target_sources(${PROJECT_NAME} PRIVATE src/ears.cpp)
 target_compile_options(${PROJECT_NAME} PRIVATE /Zc:preprocessor /permissive- /EHsc /W4)
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 # SkyrimNet C++ API headers from the SkyrimNet devkit (CppAPI/, MIT; see include/SkyrimNet/LICENSE).

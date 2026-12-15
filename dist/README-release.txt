@@ -1,5 +1,5 @@
-Hjalti + Canine Drives 0.26.7 - PRE-RELEASE
-============================================
+Hjalti + Canine Drives 0.26.36 - PRE-RELEASE
+=============================================
 
 An early public build: expect rough edges, and keep your saves backed up. Install it as one
 mod with Mod Organizer 2 (Install a mod from archive) or Vortex.
@@ -20,6 +20,11 @@ layer that gives him a dog's mind:
   been apart, and warms you when you're cold (with Frostfall).
 - He grows with your level, and runes work into his coat as he witnesses dragon souls
   taken, each step bringing a gift: Frost Bite, Perseverance, Frost Step and Frost Howl.
+- He has a will of his own: now and then he slips away for a few days, then comes looking
+  for you and waits to be taken back.
+- He gets wet and shakes it off, rolls in dead things, sings along with bards, and crouches
+  low when you sneak.
+- He fetches. See "The sphere" below.
 - He's a dog: he barks and whines out loud. Speak to him over SkyrimNet's mind-link
   (telepathy) to hear his thoughts in words.
 
@@ -28,6 +33,25 @@ Where to find him
 Outside the Sleeping Giant Inn in Riverwood. He wanders around there until something
 gives him a follow package; ask him to come along through SkyrimNet. Works on a new or
 existing save; a new game is the cleanest start.
+
+Talking to him
+--------------
+Activate him for plain dialogue lines: follow me, stay here, go home (these three use
+SeverActions), feed him, pet him, and go find your ball (when it's lying somewhere).
+
+The sphere
+----------
+His sphere isn't placed in the world yet, so for now get it from the console:
+  help "Strange Sphere"
+  player.additem <the MISC id it lists> 1
+Having it teaches you the lesser power Throw the Sphere: equip it, hold the shout key to
+wind up, release to throw. There is only ever one sphere; extra copies are removed.
+
+Updating from 0.26.7
+--------------------
+Replace the old mod (don't merge): some prompt files were renamed, and leftovers would give
+him the same instructions twice. Back up your save first. If he's away on a run-off and you
+want him back at once, type runoff recover into Set Drives (Debug).
 
 Requirements
 ------------
@@ -39,7 +63,8 @@ Requirements
 - Open Animation Replacer (his own animations: rollover, play bow, wiggle, sleep and
   lying poses, sniffs, sneeze, head tilt, barks)
 
-Optional: Frostfall (he presses close and warms you when you're cold).
+Optional: Frostfall (he presses close and warms you when you're cold). Magelight UI 1.11 or
+later (his in-game settings book and notification cards).
 
 If you use BodyLanguage: it may describe Hjalti as naked or comment on his body. That's
 a known gap; his own prompt tells him clothes mean nothing to a dog.
@@ -49,6 +74,8 @@ Settings
 SkyrimNet dashboard > Settings > Plugins > Canine Drives. Every number is adjustable and
 changes apply within a few seconds, no restart needed. Worth knowing:
 
+- Liveliness (General): Calm, Normal (the default) or Full Husky (as busy as 0.26.7 was).
+- Run-off: switch his wanderings off, or change how often and how long he's gone.
 - Carcass Meat (Feeding): 0 = he only eats animals (default), 1 = people too while you
   wear the Ring of Namira or are a werewolf, 2 = people too, always. Never children.
 - Take Owned Food and Owners Charge You (Events), both on by default: when he's hungry he
@@ -73,12 +100,18 @@ Open an issue at https://github.com/Nosimo-SN/Hjalti/issues with:
 
 Credits and licence
 -------------------
-Canine Drives (CanineDrives.dll) is GPL-3.0-or-later; see SKSE\Plugins\CanineDrives_LICENSE.txt
-and CanineDrives_THIRD_PARTY_NOTICES.md. Source: https://github.com/Nosimo-SN/Hjalti
+Canine Drives (CanineDrives.dll), its SkyrimNet layer and OAR configs are GPL-3.0-or-later;
+see SKSE\Plugins\CanineDrives_LICENSE.txt. Source: https://github.com/Nosimo-SN/Hjalti
+
+Hjalti's plugin, meshes, textures, animations and sounds are NOT under the GPL. They are
+based on Bethesda's game assets or other modders' work (used with permission), or have
+their own terms. Each group and its terms are listed under "Assets" in
+SKSE\Plugins\CanineDrives_THIRD_PARTY_NOTICES.md.
 
 - Sound effects (barks, whines, growls, sniffs, sneezes, eating, and the Frost Step, Frost
-  Howl and Perseverance sounds) were generated with ElevenLabs (elevenlabs.io). They are
+  Howl and Perseverance sounds, his songs and the rest) were generated with ElevenLabs (elevenlabs.io). They are
   shared for non-commercial use only.
+- The sphere is reworked by script from vanilla Dwemer assets.
 - Hjalti's meshes and textures are based on the vanilla Dawnguard husky. His animations
   were made by script from the vanilla dog skeleton and clips, using PyNifly
   (BadDogSkyrim) and serde-hkx.

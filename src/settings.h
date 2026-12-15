@@ -92,10 +92,22 @@ namespace Canine
 	double npcPetCooldown = 180.0;  // real seconds between pets from anyone
 	// Hunting: he runs down game, and eats from carcasses.
 	bool   hunting = true;
+	bool   runoffNarrate = true;  // a run-off is told as a narration a companion reacts to (off: a quiet event)
+	double runoffSpeedBoost = 50.0;  // percent added to his speed while he travels on a run-off
+	double runoffDays = 3.0;  // game days at his destination before he comes looking for the player
+	// The run-off trigger (2026-11-22, a proof of concept: random, no drives): after runoffCooldown game days back with
+	// the player, a roll each game hour; each failed roll adds runoffGrowth to the next one's chance.
+	bool   runoffEnabled = true;
+	double runoffCooldown = 7.0;  // game days
+	double runoffChance = 0.5;    // percent per game-hour roll
+	double runoffGrowth = 0.5;    // percent added per failed roll
 	double huntCooldown = 10.0;  // real minutes between hunts
 	// Prey whose health right now is at most this many of his bites (Frost Bite included) dies to his first bite;
 	// anything tougher is a real fight.
 	double killBiteMultiple = 3.0;
+	// The shake's splash as a direct narration from the nearest person who got wet (they react), not a quiet event.
+	bool   shakeNarrate = false;
+	bool   scentNarrate = false;  // a scent reaction goes to SkyrimNet as a narration (off: a quiet event)
 	double carcassMeal = 50.0;   // hunger a carcass takes off
 	// Whose bodies count as food: 0 animals only, 1 people too when the player wears the Ring of Namira or is a werewolf,
 	// 2 people too, always. Never children, whatever this says.
@@ -156,6 +168,9 @@ namespace Canine
 
 		// Top-left notifications when he settles for a nap, wakes from one, or keeps a dream.
 		bool notify = true;
+
+		// A Magelight popup when he asks for food and the player's pack opens for him (the gift menu).
+		bool foodPopup = true;
 
 		// Dreams: after sleeping beside the player (or a long nap) a dream goes into his recent events.
 		bool   dreamsEnabled = true;

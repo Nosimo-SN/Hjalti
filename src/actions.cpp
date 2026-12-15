@@ -1,19 +1,25 @@
-﻿// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nosimo-SN. Part of Canine Drives.
 #include "actions.h"
 
 #include "CanineDrivesAPI.h"
 
+#include "ball.h"
 #include "bridge.h"
 #include "combat.h"
 #include "dreams.h"
 #include "drives.h"
 #include "gifts.h"
 #include "idles.h"
+#include "magelight.h"
 #include "progression.h"
+#include "runoff.h"
+#include "errand.h"
+#include "sphere.h"
 #include "inputs.h"
 #include "mood.h"
 #include "soundcues.h"
+#include "stink.h"
 #include "runes.h"
 #include "senses.h"
 #include "sleep.h"
@@ -52,7 +58,19 @@ namespace Canine::Actions
 		constexpr auto  kSettleTime = 10s;        // after lying down, before checking he stayed down (the lie-down takes a while)
 		constexpr auto  kUpBeforeRelay = 5s;      // how long he must stay up before he's laid back down
 		constexpr int   kMaxRelays = 2;           // times he's laid back down in one nap before it ends
-		constexpr float kPlayerMovedOn = 400.0f;  // the player walked this far from where the nap began
+		constexpr float kRestPlayerFar = 1200.0f;  // leave room to move around a resting dog
+		constexpr float kRoamPlayerFar = 3000.0f;  // an outing ends when separated, not after a few player steps
+
+		// Game thread: movement within the same place is fine; leaving through a door is not.
+		bool PlayerOutOfReach(RE::Actor* a_dog, RE::Actor* a_player, float a_range)
+		{
+			if (!a_dog || !a_player) {
+				return true;
+			}
+			const bool sameSpace = a_dog->GetParentCell() == a_player->GetParentCell() ||
+				(a_dog->GetWorldspace() && a_dog->GetWorldspace() == a_player->GetWorldspace());
+			return !sameSpace || a_dog->GetPosition().GetDistance(a_player->GetPosition()) > a_range;
+		}
 		constexpr auto  kSpeechGrace = 20s;       // his own lines this soon after the nap began (or its narration went out) don't wake him
 		// isIdleLay turns on as the lie-down starts: wait until he's really down. The sleep styles' lie-downs run
 		// up to 3.3 s (the curl), and from a sit the lie-down starts late: at 2 s the pause caught him still standing.
@@ -77,8 +95,71 @@ namespace Canine::Actions
 		constexpr auto   kRollClip = 6700ms;       // the rollover clip is 6.57 s
 		constexpr auto   kRollAgain = 90s;         // a roll is a big thing: not often
 		constexpr double kRollRelief = 10.0;
+		// Rolling in something foul (the RollInSomething action): the same warning idle, code 53, swapped for the stink roll.
+		constexpr auto   kStinkClip = 10450ms;     // the stink roll clip is 10.33 s
+		constexpr auto   kStinkAgain = 120s;
+		std::atomic<Clock::rep> g_lastStinkTick{ 0 };  // steady_clock ticks; 0 = never (read by eligibility on workers)
+		std::string             g_stinkWhat;           // game thread: what the action named, for the next stink roll
+		// Before the roll: the thing named, if something by that name lies near him, and he walks over to it first.
+		constexpr float  kStinkRange = 1500.0f;    // about 70 ft, on his floor
+		constexpr float  kStinkReach = 150.0f;     // there (the package stops about here)
+		constexpr float  kStinkStalled = 240.0f;   // or this close and no nearer for a moment (a body's root can sit off its middle)
 		constexpr int    kRollInsteadOfBow = 30;   // percent of the random restless bows that become a roll (if he may)
 		std::atomic<Clock::rep> g_lastRollTick{ 0 };  // steady_clock ticks; 0 = never (read by eligibility on workers)
+		// The shake (after a swim, in rain or snow, a dialogue action): the same warning idle, code 51 dry / 52 wet.
+		constexpr auto   kShakeClip = 2900ms;      // the shake clip is 2.75 s
+		constexpr auto   kShakeAgain = 45s;
+		std::atomic<Clock::rep> g_lastShakeTick{ 0 };  // steady_clock ticks; 0 = never (read by eligibility on workers)
+		// His coat, in four stages (the user, 2026-11-17): 1 dry, 2 slightly damp, 3 uncomfortably wet, 4 completely soaked.
+		// A swim soaks him (4); rain wets him a stage at a time; out of the water and the rain he dries a stage at a time;
+		// each wet shake takes a stage off. Only at 4 does the DLL shake him on its own (20-30 s out of the water, 5-15 s
+		// after the rain soaks him through), once he's able; below that a shake is his own choice (the ShakeOff and
+		// ShakeWaterOn actions). The auto shake is dropped if he dries below 4 first or goes back in the water.
+		constexpr int    kAfterSwimMin = 20, kAfterSwimMax = 30;  // seconds
+		constexpr int    kAfterRainMin = 5, kAfterRainMax = 15;
+		constexpr std::array<int, 5> kDryAfter{ 0, 0, 360, 300, 180 };  // seconds at a stage (out of rain and water) before it drops
+		std::atomic<int>                 g_wetStage{ 1 };
+		Clock::time_point                g_wetStageAt{};  // when the stage last changed or rain last kept it up (drying counts from here)
+		double                           g_rainSoak = 0.0;     // seconds in the rain towards the next stage
+		double                           g_rainSoakNeed = 0.0;  // ...needed (rolled per stage)
+		bool                             g_wasSwimming = false;
+		std::optional<Clock::time_point> g_shakeDue;
+		const char*                      g_shakeDueWhy = "";
+		// Snow: outdoors in it for a while (120-240 s), then a shake that flings it off, at most every 4-8 minutes.
+		constexpr auto   kWeatherCheck = 5s;
+		Clock::time_point g_nextWeatherCheck{};
+		double            g_weatherExposed = 0.0;   // seconds out in snow, eased back down under shelter or when it stops
+		double            g_weatherNeed = 0.0;      // seconds needed for the next snow shake (rolled after each)
+		Clock::time_point g_nextWeatherShake{};
+		// Whoever is close when the spray flies (the clip's 0.72 s marker) is named in the shake's event.
+		constexpr float  kSplashRange = 200.0f;   // about 9 ft
+		constexpr auto   kSplashFallback = 1300ms;   // the clip's marker is at 0.72 s; this only if it never comes
+		enum class Coat { kDry, kWet, kSnow };
+		struct Splash
+		{
+			RE::FormID        dog = 0;
+			Coat              coat = Coat::kDry;
+			Clock::time_point due{};
+			int               stage = 1;   // his wet stage before this shake (how much water flies)
+			RE::FormID        mark = 0;    // ShakeWaterOn: the one he went over to (counted as in reach a little farther out)
+		};
+		std::optional<Splash> g_splash;
+		// The spray itself (wet or snow): the vanilla water splash re-aimed sideways from his coat (DogAnimKit
+		// make_shake_spray.py, meshes\Actors\Hjalti\FX\ShakeSpray.nif), spawned at his feet as a temporary particle
+		// effect, the way the game plays that splash as an impact. (Attached to him as an art object, 2026-11-16, it drew
+		// nothing.) Each spawn is one short burst, so it plays a few times across the hard part of the shake, timed from
+		// the clip's ShakeStart marker.
+		constexpr auto   kSprayModel = "Actors\\Hjalti\\FX\\ShakeSpray.nif";          // water: fine spray
+		constexpr auto   kSnowSprayModel = "Actors\\Hjalti\\FX\\ShakeSpraySnow.nif";  // snow: big soft puffs
+		constexpr int    kSprayBursts = 3;       // soaked; one fewer each stage drier
+		constexpr auto   kSprayEvery = 330ms;
+		constexpr float  kSprayLasts = 1.5f;     // seconds each burst lives (its droplets land well before)
+		std::atomic<bool>       g_snowInCoat{ false };
+		RE::FormID              g_shakeMark = 0;  // game thread: ShakeWaterOn's target, picked up by the next shake
+		// ShakeWaterOn: he walks over to someone (the run package, as Snatch) and shakes himself off beside them.
+		constexpr float  kShakeAtRange = 1500.0f;   // whom he may pick
+		constexpr float  kShakeAtReached = 190.0f;  // just outside the package's arrival radius (150), inside the splash
+		constexpr float  kShakeAtMarkReach = 280.0f;  // the one he went to still counts as splashed this far out
 		// The curious head tilt (a dialogue action): the talk-bark idle, standing or sitting, its clip swapped for code 45.
 		constexpr auto   kTiltClip = 4400ms;       // the tilt clip is 4.3 s
 		constexpr auto   kTiltAgain = 20s;         // a second tilt right after the first looks like a tic
@@ -141,6 +222,7 @@ namespace Canine::Actions
 		constexpr int        kPlayPriority = 100;
 		constexpr RE::FormID kXMarker = 0x3B;            // Skyrim.esm XMarker
 		constexpr RE::FormID kTravelRun = 0x02B053;      // SeverActions.esp SeverActions_TravelRun
+		constexpr RE::FormID kTravelWalk = 0x02B051;     // SeverActions.esp SeverActions_TravelWalk (the same, at a walk)
 		constexpr RE::FormID kTravelTarget = 0x02B050;   // SeverActions.esp SeverActions_TravelTargetKW (its location)
 		// Skyrim.esm DoNothing: a plain Wait (no time limit, movement stopped, no position to keep). During a nap it
 		// replaces the follow package as an override, so his AI stays on. (SeverActions' radius-0 HoldPosition wait
@@ -191,6 +273,8 @@ namespace Canine::Actions
 
 		// Food: snapping up food lying about (Scavenge) or nosing it out of someone's pack (Snatch).
 		constexpr float      kFoodRange = 1200.0f;
+		constexpr auto       kSneakValue = RE::ActorValue::kVariable09;  // posture for OAR (actor value 76): 1 sneaking, 2 downed
+		constexpr float      kSneakWithYou = 2500.0f;  // you sneaking counts while he's this close
 		constexpr float      kFoodReached = 120.0f;  // right up at the table's edge
 		constexpr auto       kFoodSniff = 1200ms;    // nose at it before he takes it
 		constexpr auto       kFoodCooldown = 3min;
@@ -200,7 +284,15 @@ namespace Canine::Actions
 		// ("sing with the bard!") can start it, and the behavior loop offers it when he's restless.
 		constexpr double     kSingRelief = 20.0;  // at their side, walking with them (a follower trails a little)
 
-		enum class RoamKind { kPlay, kSniff, kGreet, kWarm, kScavenge, kSnatch, kHunt, kCarcass, kFish };
+		enum class RoamKind { kPlay, kSniff, kGreet, kWarm, kScavenge, kSnatch, kHunt, kCarcass, kFish, kShakeAt, kStink, kSingAt, kFetch };
+		constexpr auto kFishCooldown = 3min;
+		std::atomic<Clock::rep> g_fishReadyAt{ 0 };
+		// A trip without a meal: a short wait instead of the full cooldown, and the fish he failed on is passed over for
+		// a while, so one he can't reach doesn't draw him back again and again (2026-11-22).
+		constexpr auto kFishRetry = 30s;
+		constexpr auto kFishSkipFor = 5min;
+		std::atomic<RE::FormID> g_fishSkip{ 0 };
+		std::atomic<Clock::rep> g_fishSkipUntil{ 0 };
 		struct Roam
 		{
 			RoamKind          kind;
@@ -211,6 +303,7 @@ namespace Canine::Actions
 			float             angle = 0.0f;
 			float             radius = 0.0f;
 			bool              arrived = false;  // Sniff: he reached them; Play: he got going. Either way the event went out
+			bool              thing = false;    // Sniff: the target is a body or an object (a chest, a bedroll), not a living actor
 			Clock::time_point legSince;         // Play: when the marker last moved
 			std::optional<Clock::time_point> stillSince;  // Play: standing still since then
 			std::uint32_t     id = 0;           // Play: which run the leg checker belongs to
@@ -225,6 +318,12 @@ namespace Canine::Actions
 			Clock::time_point castNext;
 			bool              castRight = false;
 			RE::FormID        produce = 0;          // Fish: a flora fish's produce (Salmon Meat), handed over if his catch gave nothing
+			bool              carrying = false;     // Fetch: the sphere is in his jaws (his inventory), he's bringing it back
+			RE::FormID        ballBase = 0;         // Fetch: the sphere's base object, to drop it again
+			RE::NiPoint3      ballPos;              // Fetch: where the sphere was last tick (still rolling?)
+			Clock::time_point ballCheckAt;          // Fetch: when ballPos was sampled (once a second; the fast poll runs every 100 ms)
+			bool              rolling = true;       // Fetch: the sphere moved more than kBallMoved in the last second
+			Clock::time_point legStart;             // Fetch: when the sphere was thrown
 		};
 
 		// Play's current waypoint in the world: the offset is in the player's frame (x to the right, y ahead).
@@ -263,6 +362,12 @@ namespace Canine::Actions
 		// Bleedout: dogs have no bleedout pose, so an essential dog knocked down would just stand there.
 		std::atomic_bool        g_downed{ false };
 		Clock::time_point       g_nextDownPose{};
+		Clock::time_point       g_bleedSince{};
+		// Getting up from bleedout (2026-11-24): the canine graph has no bleedout state, and the engine left him down
+		// with his health full (a console kill on an essential, then healed): once he's been down a while with his
+		// health back, Canine Drives ends the bleedout itself.
+		constexpr auto  kDownAtLeast = 10s;
+		constexpr float kUpAtHealth = 0.05f;  // share of his full health (the user: vanilla gets up once any health is back)
 		// Food within his reach, found on the game thread for the eligibility checks on SkyrimNet workers.
 		std::atomic_bool        g_looseFood{ false };
 		std::atomic_bool        g_carriedFood{ false };
@@ -295,6 +400,7 @@ namespace Canine::Actions
 		bool              g_layPending = false;  // the nap began; he lies down once the wait package runs
 		constexpr auto    kHoldWait = 3s;        // the longest he waits for it (the Papyrus call can run behind)
 		Clock::time_point g_asleepSince;   // when he settled; a long enough nap can bring a dream
+		std::atomic<bool> g_asleep{ false };  // settled into his nap: his prompt says he's asleep (read on prompt threads)
 		std::atomic_bool            g_napping{ false };
 		// Pose state, game thread (g_posing is also read by eligibility on SkyrimNet workers).
 		struct PoseState
@@ -314,10 +420,18 @@ namespace Canine::Actions
 		std::atomic<Clock::rep>     g_dogLineAt{ 0 };  // his latest line: when it was registered, and how many words
 		std::atomic_int             g_dogLineWords{ 0 };
 
+		// Singing (codes 54/55): a 27-30 s clip; nothing else of his starts until it's over (any thread reads it).
+		std::atomic<Clock::rep> g_singUntil{ 0 };
+		bool SingingNow()
+		{
+			const auto until = g_singUntil.load();
+			return until && Clock::now().time_since_epoch().count() < until;
+		}
+
 		bool Calm(RE::Actor* a_dog)
 		{
 			const auto player = RE::PlayerCharacter::GetSingleton();
-			return a_dog && player && !a_dog->IsDead() && !a_dog->IsInCombat() && !player->IsInCombat() &&
+			return a_dog && player && !a_dog->IsDead() && !a_dog->IsInCombat() && !player->IsInCombat() && !SingingNow() &&
 			       a_dog->GetPosition().GetDistance(player->GetPosition()) <= kPlayerNear;
 		}
 
@@ -404,6 +518,13 @@ namespace Canine::Actions
 			RE::BSTSmartPointer<RE::IGiftMenuScriptCallback> callback;
 			RE::GiftMenu::OpenMenuAsGifter(dog, &callback, g_foodList, true);
 			logs::info("AskForFood: gift menu opened");
+			// So it's clear why the player's pack just opened (2026-12-12).
+			if (SnapshotSettings().foodPopup) {
+				const char* name = dog->GetDisplayFullName();
+				const std::string dogName = name && *name ? name : "Your dog";
+				Magelight::Toast("Asking for food", std::format("{} is hungry", dogName),
+					std::format("Give {} something from your pack, or close the window to say no.", dogName));
+			}
 			return true;
 		}
 
@@ -452,6 +573,13 @@ namespace Canine::Actions
 		{
 			const auto data = RE::TESDataHandler::GetSingleton();
 			return data ? data->LookupForm<RE::TESPackage>(kTravelRun, kSeverPlugin) : nullptr;
+		}
+
+		// Scavenge creeps up on the food at a walk (2026-11-20), which the sneak walk swaps in for (see UpdateSneak).
+		RE::TESPackage* WalkPackage()
+		{
+			const auto data = RE::TESDataHandler::GetSingleton();
+			return data ? data->LookupForm<RE::TESPackage>(kTravelWalk, kSeverPlugin) : nullptr;
 		}
 
 		RE::TESPackage* WaitPackage()
@@ -717,6 +845,7 @@ namespace Canine::Actions
 				return;
 			}
 			PackageOverride(a_dog, false);
+			PackageOverride(a_dog, false, WalkPackage());
 			// Clear the link only if it is still one of ours (the marker, a stop of his zoomies, the one he went to): if
 			// something else pointed it elsewhere meanwhile, that is theirs to keep.
 			const auto keyword = TravelTarget();
@@ -791,15 +920,74 @@ namespace Canine::Actions
 			}
 		}
 
+		// Fetch: he only ever lets the sphere go right beside the player. Anywhere else (a fight broke out, he got stuck) he
+		// keeps it in his jaws (his inventory): a sphere dropped mid-fight or out where he got stuck is hard to find.
+		constexpr float kFetchDrop = 250.0f;  // close enough to the player to let it go
+
+		// Just in front of the player's feet, on his side.
+		RE::NiPoint3 AtFeet(RE::Actor* a_dog, RE::Actor* a_player)
+		{
+			const auto playerPos = a_player->GetPosition();
+			auto       toDog = a_dog->GetPosition() - playerPos;
+			toDog.z = 0.0f;
+			const float len = toDog.Length();
+			return playerPos + (len > 1.0f ? toDog / len : RE::NiPoint3{ 0.0f, 1.0f, 0.0f }) * 60.0f + RE::NiPoint3{ 0.0f, 0.0f, 20.0f };
+		}
+
+		bool CarriesBall(RE::Actor* a_dog, RE::TESBoundObject* a_ball);
+
+		// His inventory -> the world at the player's feet. Game thread.
+		bool DropBall(RE::Actor* a_dog, RE::Actor* a_player, RE::TESBoundObject* a_ball)
+		{
+			if (!a_dog || !a_player || !a_ball) {
+				return false;
+			}
+			const auto at = AtFeet(a_dog, a_player);
+			const auto handle = a_dog->RemoveItem(a_ball, 1, RE::ITEM_REMOVE_REASON::kDropping, nullptr, nullptr, &at);
+			Ball::ShowInMouth(a_dog, CarriesBall(a_dog, a_ball));  // gone from his mouth unless he holds another
+			logs::info("Fetch: dropped the sphere at the player's feet{}", handle.get() ? "" : " (no reference came back!)");
+			return true;
+		}
+
+		bool CarriesBall(RE::Actor* a_dog, RE::TESBoundObject* a_ball)
+		{
+			if (!a_dog || !a_ball) {
+				return false;
+			}
+			const auto counts = a_dog->GetInventoryCounts([a_ball](RE::TESBoundObject& a_object) { return &a_object == a_ball; });
+			const auto it = counts.find(a_ball);
+			return it != counts.end() && it->second > 0;
+		}
+
 		void EndRoam(const char* a_why)
 		{
 			if (!g_roam) {
 				return;
 			}
 			const auto dog = RE::TESForm::LookupByID<RE::Actor>(g_roam->dog);
+			if (g_roam->kind == RoamKind::kFetch && g_roam->carrying && dog) {
+				const auto player = RE::PlayerCharacter::GetSingleton();
+				const auto ball = RE::TESForm::LookupByID<RE::TESBoundObject>(g_roam->ballBase);
+				if (player && dog->GetPosition().GetDistance(player->GetPosition()) <= kFetchDrop && !dog->IsInCombat()) {
+					DropBall(dog, player, ball);
+				} else {
+					logs::info("Fetch: ended ({}) with the sphere in his jaws; he keeps it until he's back beside the player", a_why);
+				}
+				g_roam->carrying = false;
+			}
 			TellFailure(dog, RE::TESForm::LookupByID<RE::Actor>(g_roam->target), a_why);
 			if (g_roam->kind == RoamKind::kHunt) {
 				Combat::EndHunt(dog, a_why);
+			}
+			if (g_roam->kind == RoamKind::kFish && !g_roam->arrived) {
+				// An interrupted trip is not a caught meal: a short wait, and not that fish again for a while.
+				const auto now = Clock::now();
+				g_fishReadyAt = (now + kFishRetry).time_since_epoch().count();
+				g_fishSkip = g_roam->target;
+				g_fishSkipUntil = (now + kFishSkipFor).time_since_epoch().count();
+				logs::info("Fish: no catch ({}); can try again in {}s, passing over fish {:08X} for {} min", a_why,
+					std::chrono::duration_cast<std::chrono::seconds>(kFishRetry).count(), g_roam->target,
+					std::chrono::duration_cast<std::chrono::minutes>(kFishSkipFor).count());
 			}
 			if (g_roam->kind == RoamKind::kPlay) {
 				if (const auto marker = g_marker.get(); marker && dog) {
@@ -812,7 +1000,7 @@ namespace Canine::Actions
 			if (g_roam->kind == RoamKind::kPlay && dog && dog->Is3DLoaded() && a_why == std::string_view("done")) {
 				Bark(dog, false);  // one last happy bark
 			}
-			constexpr std::array<const char*, 9> kNames{ "Play", "Sniff", "Greet", "Warm", "Scavenge", "Snatch", "Hunt", "Carcass", "Fish" };
+			constexpr std::array<const char*, 13> kNames{ "Play", "Sniff", "Greet", "Warm", "Scavenge", "Snatch", "Hunt", "Carcass", "Fish", "ShakeWaterOn", "Stink roll", "Sing", "Fetch" };
 			logs::info("{} over ({})", kNames[static_cast<std::size_t>(g_roam->kind)], a_why);
 			g_roam.reset();
 			g_roaming = false;
@@ -877,28 +1065,44 @@ namespace Canine::Actions
 			return true;
 		}
 
+		// Actors close to him that he can see: loaded, alive, calm, not hostile to him, on his floor, in his cell or
+		// worldspace. The player only with a_player. Shared by the sniff (who to trot over to) and the shake (who gets wet).
+		// The high-process list holds only the actors near the player, so this is cheap; the sight check runs last.
+		std::vector<RE::Actor*> NearbyActors(RE::Actor* a_dog, float a_range, bool a_player)
+		{
+			std::vector<RE::Actor*> found;
+			const auto              lists = RE::ProcessLists::GetSingleton();
+			if (!lists || !a_dog) {
+				return found;
+			}
+			const auto consider = [&](RE::Actor* actor) {
+				if (!actor || actor == a_dog || actor->IsDead() || !actor->Is3DLoaded() || actor->IsInCombat() ||
+					actor->IsHostileToActor(a_dog) || actor->GetParentCell() != a_dog->GetParentCell() && actor->GetWorldspace() != a_dog->GetWorldspace() ||
+					actor->GetPosition().GetDistance(a_dog->GetPosition()) > a_range ||
+					std::abs(actor->GetPosition().z - a_dog->GetPosition().z) > kRouteFloor) {  // not upstairs or below
+					return;
+				}
+				bool unused = false;
+				if (a_dog->HasLineOfSight(actor, unused)) {  // nobody behind a wall or a closed door
+					found.push_back(actor);
+				}
+			};
+			for (const auto& handle : lists->highActorHandles) {
+				const auto actor = handle.get().get();
+				if (actor && !actor->IsPlayerRef()) {
+					consider(actor);
+				}
+			}
+			if (a_player) {
+				consider(RE::PlayerCharacter::GetSingleton());
+			}
+			return found;
+		}
+
 		// Someone loaded, calm and close enough to trot over to: a person or an animal, never the player or a foe.
 		RE::Actor* PickSniffTarget(RE::Actor* a_dog)
 		{
-			const auto lists = RE::ProcessLists::GetSingleton();
-			if (!lists) {
-				return nullptr;
-			}
-			std::vector<RE::Actor*> found;
-			for (const auto& handle : lists->highActorHandles) {
-				const auto actor = handle.get().get();
-				if (!actor || actor == a_dog || actor->IsPlayerRef() || actor->IsDead() || !actor->Is3DLoaded() || actor->IsInCombat() ||
-					actor->IsHostileToActor(a_dog) || actor->GetParentCell() != a_dog->GetParentCell() && actor->GetWorldspace() != a_dog->GetWorldspace() ||
-					actor->GetPosition().GetDistance(a_dog->GetPosition()) > kSniffRange ||
-					std::abs(actor->GetPosition().z - a_dog->GetPosition().z) > kRouteFloor) {  // not upstairs or below
-					continue;
-				}
-				bool unused = false;
-				if (!a_dog->HasLineOfSight(actor, unused)) {
-					continue;  // a dog sniffs what he can see and smell: nobody behind a wall or a closed door
-				}
-				found.push_back(actor);
-			}
+			std::vector<RE::Actor*> found = NearbyActors(a_dog, kSniffRange, false);
 			// Someone standing about rather than walking past: he'd only be chasing them across the room. Among those,
 			// one of the nearest few.
 			std::vector<RE::Actor*> still;
@@ -913,15 +1117,60 @@ namespace Canine::Actions
 			return pool[std::uniform_int_distribution<std::size_t>(0, nearest - 1)(Random())];
 		}
 
-		bool Sniff(RE::Actor* a_dog)
+		// A body or an object near the dog whose name matches a_name (exactly, or one name within the other), on his floor:
+		// for SniffTarget when no living actor has that name. The nearest of the best matches.
+		RE::TESObjectREFR* FindNamedThing(RE::Actor* a_dog, std::string_view a_name, float a_range)
+		{
+			const auto tes = RE::TES::GetSingleton();
+			if (!a_dog || !tes || a_name.empty()) {
+				return nullptr;
+			}
+			auto lower = [](std::string_view a_text) {
+				std::string out(a_text);
+				std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				return out;
+			};
+			auto want = lower(a_name);
+			for (const auto* article : { "the ", "a ", "an ", "some " }) {
+				if (want.starts_with(article)) {
+					want.erase(0, std::strlen(article));
+					break;
+				}
+			}
+			const auto center = a_dog->GetPosition();
+			RE::TESObjectREFR* best = nullptr;
+			int                bestRank = 0;
+			float              bestDistance = a_range;
+			tes->ForEachReferenceInRange(a_dog, a_range, [&](RE::TESObjectREFR* a_ref) {
+				if (!a_ref || a_ref == a_dog || a_ref->IsPlayerRef() || a_ref->IsDisabled() || a_ref->IsDeleted() || !a_ref->Is3DLoaded() ||
+					std::abs(a_ref->GetPosition().z - center.z) > kRouteFloor) {
+					return RE::BSContainer::ForEachResult::kContinue;
+				}
+				if (const auto actor = a_ref->As<RE::Actor>(); actor && !actor->IsDead()) {
+					return RE::BSContainer::ForEachResult::kContinue;  // the living are FindNamed's
+				}
+				const char* raw = a_ref->GetDisplayFullName();
+				if (!raw || !*raw) {
+					return RE::BSContainer::ForEachResult::kContinue;
+				}
+				const auto name = lower(raw);
+				const int  rank = name == want ? 2 : (name.find(want) != std::string::npos || want.find(name) != std::string::npos) ? 1 : 0;
+				const float distance = a_ref->GetPosition().GetDistance(center);
+				if (rank > bestRank || (rank == bestRank && rank > 0 && distance < bestDistance)) {
+					best = a_ref;
+					bestRank = rank;
+					bestDistance = distance;
+				}
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+			return bestRank > 0 ? best : nullptr;
+		}
+
+		// He trots over to a_target (a living actor, or with a_thing a body or an object) and noses about there.
+		bool StartSniff(RE::Actor* a_dog, RE::TESObjectREFR* a_target, bool a_thing)
 		{
 			const auto player = RE::PlayerCharacter::GetSingleton();
-			if (!a_dog || !player || g_napping || g_roam) {
-				return false;
-			}
-			const auto target = PickSniffTarget(a_dog);
-			if (!target) {
-				logs::info("Sniff: nobody close enough to sniff");
+			if (!a_dog || !player || !a_target || g_napping || g_roam) {
 				return false;
 			}
 			// The same run package as Play, aimed at them: it stops him within 150 of them, nose to them. (The keep-offset mode
@@ -931,17 +1180,57 @@ namespace Canine::Actions
 				logs::warn("Sniff: SeverActions' travel package isn't loaded");
 				return false;
 			}
-			a_dog->extraList.SetLinkedRef(target, keyword);
+			a_dog->extraList.SetLinkedRef(a_target, keyword);
 			PackageOverride(a_dog, true);
-			g_roam = Roam{ RoamKind::kSniff, a_dog->GetFormID(), target->GetFormID(), Clock::now() + kSniffReach, player->GetPosition() };
-			g_roam->closest = a_dog->GetPosition().GetDistance(target->GetPosition());
+			g_roam = Roam{ RoamKind::kSniff, a_dog->GetFormID(), a_target->GetFormID(), Clock::now() + kSniffReach, player->GetPosition() };
+			g_roam->thing = a_thing;
+			g_roam->closest = a_dog->GetPosition().GetDistance(a_target->GetPosition());
 			g_roam->closestAt = Clock::now();
 			g_roaming = true;
 			g_roamStill = false;
 			Training::Did("sniff");
 			Drives::Adjust(Drive::kRestless, -kSniffRelief, SnapshotSettings());
-			logs::info("Action Sniff ({}; restless -> {:.1f})", target->GetDisplayFullName(), Drives::Value(Drive::kRestless));
+			logs::info("Action Sniff ({}{}; restless -> {:.1f})", a_target->GetDisplayFullName(), a_thing ? ", a thing" : "",
+				Drives::Value(Drive::kRestless));
 			return true;
+		}
+
+		bool Sniff(RE::Actor* a_dog)
+		{
+			if (!a_dog || g_napping || g_roam) {
+				return false;
+			}
+			const auto target = PickSniffTarget(a_dog);
+			if (!target) {
+				logs::info("Sniff: nobody close enough to sniff");
+				return false;
+			}
+			return StartSniff(a_dog, target, false);
+		}
+
+		RE::Actor* FindNamed(RE::Actor* a_dog, std::string_view a_name, float a_range);  // below, with ShakeWaterOn
+
+		// SniffTarget: the one the model named. A living person or creature by that name first, then a body or an object;
+		// no name, or nothing by that name close by, and he picks someone near as Sniff does.
+		bool SniffNamed(RE::Actor* a_dog, std::string a_name)
+		{
+			while (!a_name.empty() && std::isspace(static_cast<unsigned char>(a_name.back()))) {
+				a_name.pop_back();
+			}
+			while (!a_name.empty() && std::isspace(static_cast<unsigned char>(a_name.front()))) {
+				a_name.erase(0, 1);
+			}
+			if (a_name.empty() || a_name == "{}" || a_name == "null") {
+				return Sniff(a_dog);
+			}
+			if (const auto actor = FindNamed(a_dog, a_name, kSniffRange); actor && !actor->IsHostileToActor(a_dog)) {
+				return StartSniff(a_dog, actor, false);
+			}
+			if (const auto thing = FindNamedThing(a_dog, a_name, kSniffRange)) {
+				return StartSniff(a_dog, thing, true);
+			}
+			logs::info("SniffTarget: nothing called '{}' close by; he picks someone near", a_name);
+			return Sniff(a_dog);
 		}
 
 		// He runs to the player on the run package (as Sniff does to anyone else).
@@ -1064,12 +1353,13 @@ namespace Canine::Actions
 			}
 			const auto now = Clock::now();
 			const bool close = a_dog && player && a_dog->Is3DLoaded() && a_dog->GetPosition().GetDistance(player->GetPosition()) <= kWarmClose;
-			if (now >= *g_warmUntil || !close || ExposureLevel() < 0) {
-				logs::info("Warm: over ({})", now >= *g_warmUntil ? "done" : !close ? "apart" : "Frostfall stopped");
+			const bool apart = !a_dog || !a_dog->Is3DLoaded() || PlayerOutOfReach(a_dog, player, kRestPlayerFar);
+			if (now >= *g_warmUntil || apart || ExposureLevel() < 0) {
+				logs::info("Warm: over ({})", now >= *g_warmUntil ? "done" : apart ? "apart" : "Frostfall stopped");
 				g_warmUntil.reset();
 				return;
 			}
-			if (now >= g_warmNext) {
+			if (close && now >= g_warmNext) {
 				WarmPlayer(g_warmedOnce ? kWarmLater : kWarmFirst);
 				logs::info("Warm: exposure -{:.0f}", g_warmedOnce ? kWarmLater : kWarmFirst);
 				g_warmedOnce = true;
@@ -1088,6 +1378,8 @@ namespace Canine::Actions
 			return true;
 		}
 
+		bool SingNow(RE::Actor* a_dog, int a_song, const char* a_why);  // below, with the other clips
+
 		bool SingReady(RE::Actor* a_dog)
 		{
 			const auto song = Senses::SongNearby();
@@ -1097,19 +1389,22 @@ namespace Canine::Actions
 			return a_dog && song && song->id != g_sangSong && cooled;
 		}
 
-		bool Sing(RE::Actor* a_dog)
+		// Singing with a bard: he goes over to them first (the run package, as Sniff does) when they're more than this far,
+		// and sings once he's near, part of the audience rather than at their feet.
+		constexpr float kSingNear = 330.0f;     // about 15 ft
+		std::uint32_t   g_singSongId = 0;       // game thread: the song he set off to join
+
+		// Game thread: he sings now, where he is: the clip, then the event and the rest (the song's own once-only mark).
+		bool SingHere(RE::Actor* a_dog, std::uint32_t a_songId, RE::Actor* a_bard)
 		{
-			const auto song = Senses::SongNearby();
 			const auto player = RE::PlayerCharacter::GetSingleton();
-			if (!a_dog || !player || !song || g_napping || g_roam) {
+			// The sing clip (sit, howl to one of his two songs, stand; the song plays on the clip's own marker)
+			if (!player || !SingNow(a_dog, 0, "along with a bard")) {
 				return false;
 			}
-			g_sangSong = song->id;
+			g_sangSong = a_songId;
 			g_lastSing = Clock::now().time_since_epoch().count();
-			Idles::Play(a_dog, Idles::kDogSit, "idleSitStart");
-			SoundLater(a_dog->GetFormID(), 900ms, kHowlSound);
-			SoundLater(a_dog->GetFormID(), 4500ms, kHowlSound);
-			const auto bard = RE::TESForm::LookupByID<RE::Actor>(song->bard);
+			const auto bard = a_bard;
 			const char* bardName = bard ? bard->GetDisplayFullName() : nullptr;
 			Tell(a_dog, bard ? bard : player,
 				std::format("{} sits back on his haunches, points his nose skyward and howls along with {}'s song, loud and wildly off-key.",
@@ -1120,6 +1415,32 @@ namespace Canine::Actions
 			Runes::Light(Runes::Flare::kSong);
 			logs::info("Action Sing (along with {}; restless -> {:.1f})", bardName ? bardName : "?", Drives::Value(Drive::kRestless));
 			return true;
+		}
+
+		bool Sing(RE::Actor* a_dog)
+		{
+			const auto song = Senses::SongNearby();
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (!a_dog || !player || !song || g_napping || g_roam) {
+				return false;
+			}
+			const auto bard = RE::TESForm::LookupByID<RE::Actor>(song->bard);
+			const auto keyword = TravelTarget();
+			const float d = bard ? a_dog->GetPosition().GetDistance(bard->GetPosition()) : 0.0f;
+			if (bard && d > kSingNear && RunPackage() && keyword) {
+				// over to the bard first; he sings once he's near (ProcessRoam)
+				a_dog->extraList.SetLinkedRef(bard, keyword);
+				PackageOverride(a_dog, true);
+				g_roam = Roam{ RoamKind::kSingAt, a_dog->GetFormID(), bard->GetFormID(), Clock::now() + kSniffReach, player->GetPosition() };
+				g_roam->closest = d;
+				g_roam->closestAt = Clock::now();
+				g_roaming = true;
+				g_roamStill = false;
+				g_singSongId = song->id;
+				logs::info("Action Sing: off to {} ({:.0f} units away) to sing along", bard->GetDisplayFullName(), d);
+				return true;
+			}
+			return SingHere(a_dog, song->id, bard);
 		}
 
 		// Something to eat: food, not a drink (wine, mead and ale count as "food" too, but are drunk with the potion sound).
@@ -1183,12 +1504,31 @@ namespace Canine::Actions
 		}
 
 		// The nearest calm person near him carrying food, and one of their food items.
-		std::pair<RE::Actor*, RE::TESBoundObject*> FindFoodCarrier(RE::Actor* a_dog)
+		// a_others: other people count too (Take Owned Food); the player's own pack always does (2026-11-21: the user
+		// wanted him to nose into theirs as well, which is no theft).
+		std::pair<RE::Actor*, RE::TESBoundObject*> FindFoodCarrier(RE::Actor* a_dog, bool a_others)
 		{
 			const auto lists = RE::ProcessLists::GetSingleton();
 			std::pair<RE::Actor*, RE::TESBoundObject*> best{ nullptr, nullptr };
 			float bestDistance = kFoodRange;
-			if (!lists) {
+			if (!lists || !a_dog) {
+				return best;
+			}
+			if (const auto player = RE::PlayerCharacter::GetSingleton(); player && !player->IsInCombat() &&
+				(player->GetParentCell() == a_dog->GetParentCell() || player->GetWorldspace() && player->GetWorldspace() == a_dog->GetWorldspace()) &&
+				std::abs(player->GetPosition().z - a_dog->GetPosition().z) <= kRouteFloor) {
+				const float distance = player->GetPosition().GetDistance(a_dog->GetPosition());
+				const auto  food = distance < bestDistance ? player->GetInventory([](RE::TESBoundObject& a_object) { return IsFood(&a_object); }) :
+				                                             RE::TESObjectREFR::InventoryItemMap{};
+				for (const auto& [object, data] : food) {
+					if (data.first > 0) {
+						best = { player, object };
+						bestDistance = distance;
+						break;
+					}
+				}
+			}
+			if (!a_others) {
 				return best;
 			}
 			for (const auto& handle : lists->highActorHandles) {
@@ -1229,7 +1569,7 @@ namespace Canine::Actions
 			const bool loaded = a_dog && a_dog->Is3DLoaded() && !a_dog->IsDead();
 			const auto s = SnapshotSettings();
 			const auto loose = loaded ? FindLooseFood(a_dog, s.takeOwnedFood) : nullptr;
-			const auto carrier = loaded && s.takeOwnedFood ? FindFoodCarrier(a_dog).first : nullptr;
+			const auto carrier = loaded ? FindFoodCarrier(a_dog, s.takeOwnedFood).first : nullptr;
 			if ((loose != nullptr) != g_looseFood.load() || (carrier != nullptr) != g_carriedFood.load()) {
 				logs::info("Food in reach: {} lying about, {} carried", loose ? loose->GetDisplayFullName() : "none",
 					carrier ? carrier->GetDisplayFullName() : "nobody");
@@ -1266,7 +1606,7 @@ namespace Canine::Actions
 		{
 			const auto player = RE::PlayerCharacter::GetSingleton();
 			const auto keyword = TravelTarget();
-			if (!a_dog || !player || g_napping || g_roam || !RunPackage() || !keyword) {
+			if (!a_dog || !player || g_napping || g_roam || !WalkPackage() || !keyword) {
 				return false;
 			}
 			const auto food = FindLooseFood(a_dog, SnapshotSettings().takeOwnedFood);
@@ -1275,7 +1615,7 @@ namespace Canine::Actions
 				return false;
 			}
 			a_dog->extraList.SetLinkedRef(food, keyword);
-			PackageOverride(a_dog, true);
+			PackageOverride(a_dog, true, WalkPackage());  // creeping up on it (the sneak walk)
 			g_roam = Roam{ RoamKind::kScavenge, a_dog->GetFormID(), food->GetFormID(), Clock::now() + kSniffReach, player->GetPosition() };
 			g_roam->closest = a_dog->GetPosition().GetDistance(food->GetPosition());
 			g_roam->closestAt = Clock::now();
@@ -1290,10 +1630,10 @@ namespace Canine::Actions
 		{
 			const auto player = RE::PlayerCharacter::GetSingleton();
 			const auto keyword = TravelTarget();
-			if (!a_dog || !player || g_napping || g_roam || !RunPackage() || !keyword || !SnapshotSettings().takeOwnedFood) {
+			if (!a_dog || !player || g_napping || g_roam || !RunPackage() || !keyword) {
 				return false;
 			}
-			const auto [carrier, item] = FindFoodCarrier(a_dog);
+			const auto [carrier, item] = FindFoodCarrier(a_dog, SnapshotSettings().takeOwnedFood);
 			if (!carrier || !item) {
 				logs::info("Snatch: nobody near is carrying food");
 				return false;
@@ -1377,6 +1717,255 @@ namespace Canine::Actions
 				food->SetDelete(true);
 			}
 			EndRoam("done");
+		}
+
+		// --- fetch -------------------------------------------------------------------------------------------
+
+		constexpr float kFetchReach = 170.0f;        // close enough to snap it up (the run package stops ~145 short)
+		constexpr float kFetchStalledNear = 350.0f;  // or as close as he can get (the run package may stop short), stuck there a moment
+		constexpr float kFetchFromPlayer = 3000.0f;  // he only chases a throw he's around for
+		constexpr auto  kFetchLeg = 40s;             // each way
+		constexpr auto  kFetchNoHeadway = 10s;
+		constexpr float kBallMoved = 80.0f;          // the sphere still rolling: his run is re-aimed at it
+		constexpr float kFetchHeadway = 60.0f;       // this much closer counts as progress (he covers ~400 u/s running)
+
+		std::atomic<RE::FormID> g_dogSeen{ 0 };  // the dog the tick last handed us
+
+		constexpr auto  kFetchNoCatch = 700ms;     // never taken in this long after the throw
+		constexpr auto  kFetchLandBy = 3s;         // counted as down by then even if no landing was seen
+		constexpr auto  kFetchNudge = 1500ms;      // standing still this long with somewhere to go: restart his run
+
+		// The run package completes when he gets near its target and doesn't restart by itself when the target moves on
+		// (the sphere rolled, the player walked): standing still with distance left, his AI is reset. Game thread.
+		void NudgeRun(RE::Actor* a_dog, bool a_farToGo)
+		{
+			const auto now = Clock::now();
+			if (!a_farToGo || a_dog->IsMoving() || now - g_roam->legSince < kFetchNudge) {
+				return;
+			}
+			g_roam->legSince = now;
+			a_dog->EvaluatePackage(true, true);
+			logs::info("Fetch: standing still with ground to cover; restarting his run");
+		}
+
+		// The 1 s tick is too coarse for fetch (he stood a second or two at the sphere and at the player before acting):
+		// while a fetch runs, ProcessFetch also runs every 100 ms. Only the game thread changes g_fetchRun.
+		constexpr auto       kFetchPoll = 100ms;
+		std::atomic_uint32_t g_fetchRun{ 0 };
+		void                 ProcessFetch(RE::Actor* a_dog);
+
+		void StartFetchPoll()
+		{
+			const auto id = ++g_fetchRun;
+			std::thread([id] {
+				while (g_fetchRun.load() == id) {
+					std::this_thread::sleep_for(kFetchPoll);
+					SKSE::GetTaskInterface()->AddTask([id] {
+						if (g_fetchRun.load() != id) {
+							return;
+						}
+						if (!g_roam || g_roam->kind != RoamKind::kFetch) {
+							++g_fetchRun;  // the fetch is over: this poll stops
+							return;
+						}
+						ProcessFetch(RE::TESForm::LookupByID<RE::Actor>(g_roam->dog));
+					});
+				}
+			}).detach();
+		}
+
+		bool StartFetch(RE::Actor* a_dog, RE::TESObjectREFR* a_ball)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto keyword = TravelTarget();
+			if (!a_dog || !a_ball || !player || !keyword || !RunPackage()) {
+				return false;
+			}
+			if (!a_dog->Is3DLoaded() || a_dog->IsDead() || g_napping || g_downed || Singing() || RunOff::Active() || Errand::Active() ||
+				a_dog->IsInCombat() || player->IsInCombat()) {
+				logs::info("Fetch: he's in no state to chase it");
+				return false;
+			}
+			if (a_dog->GetPosition().GetDistance(player->GetPosition()) > kFetchFromPlayer) {
+				logs::info("Fetch: he's too far off to see the throw");
+				return false;
+			}
+			if (g_roam) {
+				if (g_roam->kind == RoamKind::kFetch) {
+					logs::info("Fetch: already on one");
+					return false;
+				}
+				EndRoam("a sphere was thrown");
+			}
+			a_dog->extraList.SetLinkedRef(a_ball, keyword);
+			PackageOverride(a_dog, true);
+			const auto now = Clock::now();
+			g_roam = Roam{ RoamKind::kFetch, a_dog->GetFormID(), a_ball->GetFormID(), now + kFetchLeg, player->GetPosition() };
+			g_roam->closest = a_dog->GetPosition().GetDistance(a_ball->GetPosition());
+			g_roam->closestAt = now;
+			g_roam->ballPos = a_ball->GetPosition();
+			g_roam->ballCheckAt = now;
+			g_roam->legSince = now;
+			g_roam->legStart = now;
+			g_roaming = true;
+			g_roamStill = false;
+			StartFetchPoll();
+			Bark(a_dog, false);
+			logs::info("Action Fetch (sphere {:08X}, {:.0f} units away)", a_ball->GetFormID(), g_roam->closest);
+			return true;
+		}
+
+		// Game thread, every tick while he fetches: out to the sphere, snap it up, back to the player, let it go.
+		void ProcessFetch(RE::Actor* a_dog)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const char* why = nullptr;
+			if (!a_dog || a_dog->GetFormID() != g_roam->dog || a_dog->IsDead() || !a_dog->Is3DLoaded() || !player) {
+				why = "gone";
+			} else if (a_dog->IsInCombat() || player->IsInCombat()) {
+				why = "a fight";
+			} else if (g_napping || g_downed) {
+				why = "down";
+			}
+			const auto now = Clock::now();
+			RE::TESObjectREFR* ball = nullptr;
+			if (!why && !g_roam->carrying) {
+				ball = RE::TESForm::LookupByID<RE::TESObjectREFR>(g_roam->target);
+				if (!ball || ball->IsDisabled() || ball->IsDeleted() || !ball->GetParentCell()) {
+					why = "the sphere is gone";
+				} else if (now - g_roam->closestAt >= kFetchNoHeadway) {
+					why = "can't get to it";
+				} else if (now >= g_roam->until) {
+					why = "couldn't reach it";
+				}
+			} else if (!why && (now - g_roam->closestAt >= kFetchNoHeadway || now >= g_roam->until)) {
+				why = "can't get back to you";
+			}
+			if (why && a_dog && player) {
+				const auto there = ball ? ball->GetPosition() : player->GetPosition();
+				logs::info("Fetch: giving up ({}): he is {:.0f} units from the {}, closest {:.0f}", why, a_dog->GetPosition().GetDistance(there),
+					g_roam->carrying ? "player" : "sphere", g_roam->closest);
+			}
+			if (why) {
+				EndRoam(why);
+				return;
+			}
+			if (!g_roam->carrying) {
+				const auto ballPos = ball->GetPosition();
+				const float d = a_dog->GetPosition().GetDistance(ballPos);
+				// Still rolling: sampled once a second, so kBallMoved stays a per-second speed with the fast poll.
+				bool&      rolling = g_roam->rolling;
+				const bool  sample = now - g_roam->ballCheckAt >= 1s;
+				if (sample) {
+					rolling = ballPos.GetDistance(g_roam->ballPos) > kBallMoved;
+					g_roam->ballPos = ballPos;
+					g_roam->ballCheckAt = now;
+				}
+				if (rolling && sample) {
+					// A moving target isn't a stall, and the headway is measured from where it comes to rest: the
+					// distance at the throw means nothing once it has flown past him (2026-11-24: both test fetches gave
+					// up at "can't get to it" while he was running at it).
+					g_roam->closest = d;
+					g_roam->closestAt = now;
+					a_dog->EvaluatePackage(true);
+				}
+				if (d <= g_roam->closest - kFetchHeadway) {
+					g_roam->closest = d;
+					g_roam->closestAt = now;
+				}
+				// Never out of the air (2026-11-25: standing by the player he "caught" it 0.04 s after release, and it
+				// vanished mid-flight): only once it has landed. Not a height test, so a sphere up on a ledge can still be
+				// taken from as close as he gets (stalledNear). A landing the flight watch missed: down after kFetchLandBy.
+				const auto sinceThrow = now - g_roam->legStart;
+				const bool down = sinceThrow >= kFetchNoCatch && (Ball::Landed(ball->GetFormID()) || sinceThrow >= kFetchLandBy);
+				const bool stalledNear = d <= kFetchStalledNear && !rolling && now - g_roam->closestAt >= 1s;
+				if (!down || (d > kFetchReach && !stalledNear)) {
+					if (sample) {
+						logs::info("Fetch: {:.0f} units to the sphere{}", d, rolling ? " (still rolling)" : !down ? " (in the air)" : "");
+					}
+					NudgeRun(a_dog, d > kFetchReach);
+					return;
+				}
+				// Got it: into his jaws (his inventory, for now), and he turns for home.
+				const auto base = ball->GetBaseObject();
+				if (!base) {
+					EndRoam("the sphere is gone");
+					return;
+				}
+				g_roam->ballBase = base->GetFormID();
+				a_dog->AddObjectToContainer(base, nullptr, 1, nullptr);
+				Ball::ShowInMouth(a_dog, true);
+				ball->Disable();
+				ball->SetDelete(true);
+				g_roam->carrying = true;
+				g_roam->arrived = true;  // his success line goes out at the drop; no failure line for a run he made
+				g_roam->target = player->GetFormID();
+				g_roam->closest = a_dog->GetPosition().GetDistance(player->GetPosition());
+				g_roam->closestAt = now;
+				g_roam->until = now + kFetchLeg;
+				if (const auto keyword = TravelTarget()) {
+					a_dog->extraList.SetLinkedRef(player, keyword);
+				}
+				// The run package completed at the sphere and doesn't restart on a new link (2026-11-25: twice he stood
+				// there until the watchdog kicked him; removing and re-adding the override didn't help): reset his AI so a
+				// fresh run heads for the player, the way Play and Hunt restart theirs.
+				g_roam->legSince = now;
+				a_dog->EvaluatePackage(true, true);
+				PlaySound(a_dog, kSniffSound);
+				logs::info("Fetch: grabbed it ({:.0f} units off), bringing it back", d);
+				return;
+			}
+			const auto playerPos = player->GetPosition();
+			const float d = a_dog->GetPosition().GetDistance(playerPos);
+			if (d <= g_roam->closest - kFetchHeadway) {
+				g_roam->closest = d;
+				g_roam->closestAt = now;
+			}
+			if (d > kFetchDrop) {
+				NudgeRun(a_dog, true);
+				return;
+			}
+			// Home: he lets it go just in front of the player's feet.
+			DropBall(a_dog, player, RE::TESForm::LookupByID<RE::TESBoundObject>(g_roam->ballBase));
+			g_roam->carrying = false;
+			Training::Did("fetch");
+			Tell(a_dog, player, std::format("{} trots back with the sphere in his jaws and drops it at {}'s feet, tail going, eyes fixed on it, waiting for the next throw.",
+				a_dog->GetDisplayFullName(), player->GetDisplayFullName()));
+			EndRoam("done");
+		}
+
+		// Game thread, every tick: a sphere he kept from a fetch that was cut short (or one he was handed) comes back to
+		// the player once he's calm and right beside them.
+		Clock::time_point g_nextHeldBallCheck{};
+
+		void ReturnHeldBall(RE::Actor* a_dog)
+		{
+			const auto now = Clock::now();
+			if (g_roam || now < g_nextHeldBallCheck || !a_dog || !a_dog->Is3DLoaded() || a_dog->IsDead() || g_napping || g_downed ||
+				a_dog->IsInCombat() || Singing()) {
+				return;
+			}
+			g_nextHeldBallCheck = now + 3s;
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (!player || player->IsInCombat() || a_dog->GetPosition().GetDistance(player->GetPosition()) > kFetchDrop) {
+				return;
+			}
+			const auto ball = Ball::Form();
+			if (!CarriesBall(a_dog, ball)) {
+				return;
+			}
+			DropBall(a_dog, player, ball);
+			Tell(a_dog, player, std::format("{} drops the sphere he's been carrying at {}'s feet and looks up, tail wagging.",
+				a_dog->GetDisplayFullName(), player->GetDisplayFullName()));
+		}
+
+		// Game thread, every tick: the sphere shows in his mouth exactly while he carries one (after a load, a cell change
+		// that rebuilt his 3D, or a fetch cut short with it still in his jaws).
+		void SyncMouth(RE::Actor* a_dog)
+		{
+			if (a_dog && a_dog->Is3DLoaded() && !a_dog->IsDead()) {
+				Ball::ShowInMouth(a_dog, CarriesBall(a_dog, Ball::Form()));
+			}
 		}
 
 		// --- hunting and carcasses ---------------------------------------------------------------------------
@@ -1653,12 +2242,12 @@ namespace Canine::Actions
 		constexpr float kFishReachDepth = 170.0f;    // the fish swims a little below him at the surface
 		constexpr float kSalmonPreference = 0.6f;    // he's fond of salmon: one this much farther still wins
 		constexpr auto  kFishFor = 40s;
-		constexpr auto  kFishCooldown = 3min;
 		constexpr auto  kFishMarkerEvery = 400ms;    // the marker he swims to follows the fish this often
 		constexpr auto  kFishNoHeadway = 15s;
 		constexpr auto  kFishMealDelay = 1500ms;     // the catch's script hands over the loot a moment later
 		std::atomic_bool        g_fishNear{ false };
-		std::atomic<Clock::rep> g_lastFish{ 0 };     // steady_clock ticks; 0 = never
+		RE::FormID             g_loggedFish = 0;  // game-thread availability diagnostics
+		bool                   g_loggedFishReady = false;
 		std::map<RE::FormID, std::int32_t> g_fishBefore;  // his inventory just before the catch
 		Clock::time_point       g_fishMarkerAt{};
 
@@ -1730,8 +2319,8 @@ namespace Canine::Actions
 
 		bool FishCooled()
 		{
-			const auto last = g_lastFish.load();
-			return last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kFishCooldown;
+			const auto ready = g_fishReadyAt.load();
+			return ready == 0 || Clock::now() >= Clock::time_point(Clock::duration(ready));
 		}
 
 		// The nearest fish swimming within his reach (salmon first), near the player.
@@ -1767,6 +2356,9 @@ namespace Canine::Actions
 						}
 					}
 					return RE::BSContainer::ForEachResult::kContinue;
+				}
+				if (a_ref->GetFormID() == g_fishSkip.load() && Clock::now() < Clock::time_point(Clock::duration(g_fishSkipUntil.load()))) {
+					return RE::BSContainer::ForEachResult::kContinue;  // the one he just failed on
 				}
 				const float score = a_ref->GetPosition().GetDistance(center) * (IsSalmon(a_ref) ? kSalmonPreference : 1.0f);
 				if (score < bestScore) {
@@ -1808,6 +2400,15 @@ namespace Canine::Actions
 			const auto prey = able ? FindPrey(a_dog) : nullptr;
 			const auto carcass = able ? FindCarcass(a_dog, s) : nullptr;
 			const auto fish = able ? FindFish(a_dog) : nullptr;
+			const auto fishId = fish ? fish->GetFormID() : 0;
+			const bool fishReady = FishCooled();
+			if (fish && (fishId != g_loggedFish || fishReady != g_loggedFishReady)) {
+				const auto readyAt = Clock::time_point(Clock::duration(g_fishReadyAt.load()));
+				const auto wait = fishReady ? 0LL : std::chrono::ceil<std::chrono::seconds>(readyAt - now).count();
+				logs::info("Fishing: {} (ref {:08X}) nearby, cooldown {}s", fish->GetDisplayFullName(), fishId, wait);
+			}
+			g_loggedFish = fishId;
+			g_loggedFishReady = fishReady;
 			if ((prey != nullptr) != g_preyNear.load() || (carcass != nullptr) != g_carcassNear.load() || (fish != nullptr) != g_fishNear.load()) {
 				logs::info("Hunting: {} on the air, carcass {}, fish {}", prey ? prey->GetDisplayFullName() : "nothing",
 					carcass ? carcass->GetDisplayFullName() : "none", fish ? fish->GetDisplayFullName() : "none");
@@ -2157,7 +2758,7 @@ namespace Canine::Actions
 			g_roaming = true;
 			g_roamStill = false;
 			g_fishMarkerAt = now;
-			g_lastFish = now.time_since_epoch().count();
+			g_fishReadyAt = (now + kFishCooldown).time_since_epoch().count();
 			const auto s = SnapshotSettings();
 			Drives::Adjust(Drive::kRestless, -60.0, s);
 			Drives::Adjust(Drive::kTired, kPlayTiring, s);
@@ -2227,6 +2828,7 @@ namespace Canine::Actions
 					logs::info("Fish: ate {} (hunger -> {:.1f})", eaten, Drives::Value(Drive::kHunger));
 				} else if (!food) {
 					logs::info("Fish: the catch gave him nothing to eat");
+					g_roam->arrived = false;  // no meal: don't keep a successful-catch cooldown
 				}
 				EndRoam("done");
 				return;
@@ -2244,7 +2846,7 @@ namespace Canine::Actions
 				EndRoam("it got away");
 				return;
 			}
-			if (player->GetPosition().GetDistance(g_roam->playerPos) > kPlayerMovedOn) {
+			if (PlayerOutOfReach(a_dog, player, kRoamPlayerFar)) {
 				EndRoam("you moved on");
 				return;
 			}
@@ -2314,7 +2916,7 @@ namespace Canine::Actions
 				why = "a fight";
 			} else if (!body || !body->IsDead() || body->IsDisabled() || body->IsDeleted() || !body->Is3DLoaded()) {
 				why = "it's gone";
-			} else if (a_dog->GetPosition().GetDistance(player->GetPosition()) > kCarcassPlayerFar) {
+			} else if (PlayerOutOfReach(a_dog, player, kCarcassPlayerFar)) {
 				why = "you moved on";
 			} else if (!g_roam->arrived && now - g_roam->closestAt >= kNoHeadway) {
 				why = "can't get to it";
@@ -2388,6 +2990,7 @@ namespace Canine::Actions
 			if (down && !g_downed) {
 				g_downed = true;
 				g_nextDownPose = now;
+				g_bleedSince = now;
 				if (g_roam) {
 					EndRoam("he's down");
 				}
@@ -2406,6 +3009,18 @@ namespace Canine::Actions
 				const auto values = a_dog ? a_dog->AsActorValueOwner() : nullptr;
 				logs::info("Down: he's back on his feet (health {:.0f}/{:.0f})", values ? values->GetActorValue(RE::ActorValue::kHealth) : -1.0f,
 					values ? values->GetPermanentActorValue(RE::ActorValue::kHealth) : -1.0f);
+			}
+			// Healed but still held down: get him up (the next tick sees him up and stands him).
+			if (g_downed && down && now - g_bleedSince >= kDownAtLeast) {
+				const auto values = a_dog->AsActorValueOwner();
+				const float full = values ? values->GetPermanentActorValue(RE::ActorValue::kHealth) : 0.0f;
+				const float health = values ? values->GetActorValue(RE::ActorValue::kHealth) : 0.0f;
+				if (full > 0.0f && health >= kUpAtHealth * full) {
+					logs::info("Down: healed ({:.0f}/{:.0f}) but still in bleedout after {}s: getting him up", health, full,
+						std::chrono::duration_cast<std::chrono::seconds>(now - g_bleedSince).count());
+					a_dog->SetLifeState(RE::ACTOR_LIFE_STATE::kAlive);
+					g_bleedSince = now;  // if the engine puts him straight back, try again only after another wait
+				}
 			}
 			// The engine's bleedout doesn't hold a dog's pose: lay him (back) down every few seconds while it lasts.
 			if (g_downed && now >= g_nextDownPose) {
@@ -2449,14 +3064,83 @@ namespace Canine::Actions
 			Actions::PlayBow(a_dog, "restless");
 		}
 
+		bool ShakeBeside(RE::Actor* a_dog, RE::FormID a_mark);  // below, with Shake
+		void ProcessStink(RE::Actor* a_dog);                     // below, with StinkRoll
+
+		bool Sitting(RE::Actor* a_dog);  // below, with StandUpFirst
+
+		// Arrived at the one he came to sniff: the air sniff clip (three rising sniffs, nose up), the same code and carrier
+		// idle SniffAir uses. Skipped if he's sitting or lying (the clip needs him standing) or the code is held.
+		void SniffOnArrival(RE::Actor* a_dog)
+		{
+			if (!a_dog || IsLying(a_dog) || Sitting(a_dog)) {
+				return;
+			}
+			if (Mood::AirSniff(a_dog, kAirSniffClip)) {
+				Idles::Play(a_dog, Idles::kDogBarkStand, "idleDogBarkStart");
+			} else {
+				logs::info("Sniff: arrived, but the sniff clip's code is held");
+			}
+		}
+
+		// Game thread: SniffTarget on a body or an object. Like a sniff at someone, minus what only the living do (walk off,
+		// turn hostile); the event names the thing, and only he is in it.
+		void ProcessSniffThing(RE::Actor* a_dog)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto thing = RE::TESForm::LookupByID<RE::TESObjectREFR>(g_roam->target);
+			const char* why = nullptr;
+			if (!a_dog || a_dog->GetFormID() != g_roam->dog || a_dog->IsDead() || !a_dog->Is3DLoaded() || !player) {
+				why = "gone";
+			} else if (a_dog->IsInCombat() || player->IsInCombat()) {
+				why = "a fight";
+			} else if (!thing || thing->IsDisabled() || thing->IsDeleted() || !thing->Is3DLoaded()) {
+				why = "lost it";
+			} else if (PlayerOutOfReach(a_dog, player, kRoamPlayerFar)) {
+				why = "you moved on";
+			} else if (!g_roam->arrived && Clock::now() - g_roam->closestAt >= kNoHeadway) {
+				why = "can't get to it";
+			} else if (Clock::now() >= g_roam->until) {
+				why = g_roam->arrived ? "done" : "couldn't reach it";
+			}
+			if (why) {
+				EndRoam(why);
+				return;
+			}
+			const float d = a_dog->GetPosition().GetDistance(thing->GetPosition());
+			if (!g_roam->arrived && d <= g_roam->closest - kHeadway) {
+				g_roam->closest = d;
+				g_roam->closestAt = Clock::now();
+			}
+			if (!g_roam->arrived && d <= kSniffArrived) {
+				g_roam->arrived = true;
+				g_roam->until = Clock::now() + kSniffTime;
+				PlaySound(a_dog, kSniffSound);
+				SniffOnArrival(a_dog);
+				const auto body = thing->As<RE::Actor>();
+				Tell(a_dog, nullptr, body ?
+					std::format("{} goes over to {}'s body and sniffs it over, nose working.", a_dog->GetDisplayFullName(), thing->GetDisplayFullName()) :
+					std::format("{} goes over to the {} and sniffs it over, nose busy, taking in every scent on it.", a_dog->GetDisplayFullName(), thing->GetDisplayFullName()));
+				logs::info("SniffTarget: reached {}", thing->GetDisplayFullName());
+			}
+		}
+
 		// Game thread, every tick: keeps the laps going, and ends a roam the moment it should stop.
 		void ProcessRoam(RE::Actor* a_dog)
 		{
 			if (!g_roam) {
 				return;
 			}
+			if (g_roam->kind == RoamKind::kSniff && g_roam->thing) {
+				ProcessSniffThing(a_dog);
+				return;
+			}
 			if (g_roam->kind == RoamKind::kScavenge) {
 				ProcessScavenge(a_dog);
+				return;
+			}
+			if (g_roam->kind == RoamKind::kFetch) {
+				ProcessFetch(a_dog);
 				return;
 			}
 			if (g_roam->kind == RoamKind::kHunt) {
@@ -2471,6 +3155,10 @@ namespace Canine::Actions
 				ProcessCarcass(a_dog);
 				return;
 			}
+			if (g_roam->kind == RoamKind::kStink) {
+				ProcessStink(a_dog);
+				return;
+			}
 			const auto player = RE::PlayerCharacter::GetSingleton();
 			const auto target = RE::TESForm::LookupByID<RE::Actor>(g_roam->target);
 			const char* why = nullptr;
@@ -2480,9 +3168,10 @@ namespace Canine::Actions
 				why = "a fight";
 			} else if (!target || target->IsDead() || !target->Is3DLoaded() || target->IsHostileToActor(a_dog)) {
 				why = "lost them";
-			} else if (g_roam->kind == RoamKind::kSniff && target->GetPosition().GetDistance(player->GetPosition()) > kSniffRange) {
+			} else if (g_roam->kind == RoamKind::kSniff && target->GetPosition().GetDistance(player->GetPosition()) > kRoamPlayerFar) {
 				why = "they walked off";
-			} else if (g_roam->kind != RoamKind::kGreet && player->GetPosition().GetDistance(g_roam->playerPos) > kPlayerMovedOn) {
+			} else if (g_roam->kind != RoamKind::kGreet && !(g_roam->kind == RoamKind::kShakeAt && target->IsPlayerRef()) &&
+			           PlayerOutOfReach(a_dog, player, kRoamPlayerFar)) {
 				why = "you moved on";  // (a greeting runs to the player wherever they walk)
 			} else if (g_roam->kind != RoamKind::kPlay && !g_roam->arrived && Clock::now() - g_roam->closestAt >= kNoHeadway) {
 				why = "can't get to them";  // stuck behind something: no use pawing at it for the full wait
@@ -2497,19 +3186,6 @@ namespace Canine::Actions
 				}
 				return;
 			}
-			// Diagnostics while we learn whether the offset takes: where he is, whether he moves, what package runs.
-			{
-				const auto package = a_dog->GetCurrentPackage();
-				const auto  marker = g_marker.get();
-				const float toWaypoint = g_roam->kind == RoamKind::kPlay && marker ? a_dog->GetPosition().GetDistance(marker->GetPosition()) : 0.0f;
-				const auto keyword = TravelTarget();
-				const auto linked = keyword ? a_dog->extraList.GetLinkedRef(keyword) : nullptr;
-				logs::info("Roam: {:.0f} units from {}, {:.0f} from waypoint, moving={}, package {:08X} type {}, travel link {:08X}{}",
-					a_dog->GetPosition().GetDistance(target->GetPosition()), target->GetDisplayFullName(), toWaypoint, a_dog->IsMoving(),
-					package ? package->GetFormID() : 0,
-					package ? static_cast<int>(package->packData.packType.get()) : -1,
-					linked ? linked->GetFormID() : 0, linked && marker && linked == marker.get() ? " (marker)" : "");
-			}
 			if (g_roam->kind != RoamKind::kPlay && !g_roam->arrived) {
 				if (const float d = a_dog->GetPosition().GetDistance(target->GetPosition()); d <= g_roam->closest - kHeadway) {
 					g_roam->closest = d;
@@ -2521,6 +3197,7 @@ namespace Canine::Actions
 				g_roam->arrived = true;
 				g_roam->until = Clock::now() + kSniffTime;
 				PlaySound(a_dog, kSniffSound);
+				SniffOnArrival(a_dog);
 				Tell(target, a_dog, std::format("{} trots over to {} and sniffs them over, nose busy and tail wagging.",
 					a_dog->GetDisplayFullName(), target->GetDisplayFullName()));
 				logs::info("Sniff: reached {}", target->GetDisplayFullName());
@@ -2544,13 +3221,42 @@ namespace Canine::Actions
 					const char* itemName = item->GetName();
 					Training::Did("steal");
 					PlaySound(a_dog, kSniffSound);
-					// From the one robbed, so SkyrimNet has them react (as Sniff does with the one sniffed).
-					Tell(target, a_dog, std::format("{} noses into {} pack and makes off with {}!", a_dog->GetDisplayFullName(),
-						Possessive(target->GetDisplayFullName()), itemName && *itemName ? itemName : "something to eat"));
+					const auto line = std::format("{} noses into {} pack and makes off with {}!", a_dog->GetDisplayFullName(),
+						Possessive(target->GetDisplayFullName()), itemName && *itemName ? itemName : "something to eat");
+					if (target->IsPlayerRef()) {
+						// The player's own pack: no theft, and he's the one SkyrimNet answers (the player can't react).
+						Tell(a_dog, target, line);
+						target->RemoveItem(item, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, a_dog);
+					} else {
+						// From the one robbed, so SkyrimNet has them react (as Sniff does with the one sniffed).
+						Tell(target, a_dog, line);
+						target->RemoveItem(item, 1, SnapshotSettings().chargePlayer ? RE::ITEM_REMOVE_REASON::kSteal : RE::ITEM_REMOVE_REASON::kRemove, nullptr, a_dog);
+					}
 					logs::info("Snatch: took {} from {}", itemName ? itemName : "?", target->GetDisplayFullName());
-					target->RemoveItem(item, 1, SnapshotSettings().chargePlayer ? RE::ITEM_REMOVE_REASON::kSteal : RE::ITEM_REMOVE_REASON::kRemove, nullptr, a_dog);
 				}
 				EndRoam("done");
+				return;
+			}
+			if (g_roam->kind == RoamKind::kSingAt && !g_roam->arrived && a_dog->GetPosition().GetDistance(target->GetPosition()) <= kSingNear) {
+				// Near the bard: the run package lets go and he sings, if the song he came for is still playing.
+				g_roam->arrived = true;
+				EndRoam("done");
+				const auto song = Senses::SongNearby();
+				if (song && song->id == g_singSongId) {
+					SingHere(a_dog, song->id, target);
+				} else {
+					logs::info("Sing: the song ended before he got there");
+				}
+				return;
+			}
+			if (g_roam->kind == RoamKind::kShakeAt && !g_roam->arrived && a_dog->GetPosition().GetDistance(target->GetPosition()) <= kShakeAtReached) {
+				// Beside them: the run package lets go, and he shakes himself off right there (the shake's own event says
+				// who the water landed on).
+				g_roam->arrived = true;
+				const auto mark = target->GetFormID();
+				logs::info("ShakeWaterOn: reached {}", target->GetDisplayFullName());
+				EndRoam("done");
+				ShakeBeside(a_dog, mark);
 				return;
 			}
 			if (g_roam->kind == RoamKind::kWarm && !g_roam->arrived && a_dog->GetPosition().GetDistance(target->GetPosition()) <= kSniffArrived) {
@@ -2582,6 +3288,80 @@ namespace Canine::Actions
 			}
 		}
 
+		// Approach: begging and nudging for a scratch happen at the player's feet, so when he's farther off he first goes
+		// to them (2026-11-21: he sat and whined across the room, and the gift menu opened with him over there). The
+		// SeverActions travel package aimed at the player; the follow-up runs once he's close or after a timeout.
+		constexpr float kApproachFar = 260.0f;    // closer than this he's at their feet already
+		constexpr float kApproachNear = 170.0f;   // the travel package stops at 150
+		constexpr float kApproachRun = 1000.0f;   // farther than this he trots over, nearer he walks
+		constexpr auto  kApproachFor = 10s;
+		struct Approach
+		{
+			RE::FormID        dog;
+			RE::TESPackage*   package;
+			Clock::time_point until;
+			void (*then)(RE::Actor*);
+			const char* why;
+		};
+		std::optional<Approach> g_approach;  // game thread
+		std::atomic_bool        g_approached{ true };  // the gift menu waits on this
+
+		// Game thread: starts the walk to the player; false when he's close already or can't go (the caller then does
+		// its thing where he stands).
+		bool ApproachPlayer(RE::Actor* a_dog, void (*a_then)(RE::Actor*), const char* a_why)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto keyword = TravelTarget();
+			if (!a_dog || !player || !keyword || g_roam || g_napping || g_approach || !a_dog->Is3DLoaded()) {
+				return false;
+			}
+			const float distance = a_dog->GetPosition().GetDistance(player->GetPosition());
+			const auto  package = distance > kApproachRun ? RunPackage() : WalkPackage();
+			if (distance <= kApproachFar || !package) {
+				return false;
+			}
+			a_dog->extraList.SetLinkedRef(player, keyword);
+			PackageOverride(a_dog, true, package);
+			g_approach = Approach{ a_dog->GetFormID(), package, Clock::now() + kApproachFor, a_then, a_why };
+			g_approached = false;
+			logs::info("{}: he comes over to the player first ({:.0f} units)", a_why, distance);
+			return true;
+		}
+
+		// Game thread, every tick.
+		void UpdateApproach(RE::Actor* a_dog)
+		{
+			if (!g_approach) {
+				return;
+			}
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto dog = RE::TESForm::LookupByID<RE::Actor>(g_approach->dog);
+			const bool gone = !dog || dog != a_dog || dog->IsDead() || !dog->Is3DLoaded() || !player;
+			const bool there = !gone && dog->GetPosition().GetDistance(player->GetPosition()) <= kApproachNear;
+			if (!gone && !there && Clock::now() < g_approach->until) {
+				return;
+			}
+			const auto done = *g_approach;
+			g_approach.reset();
+			if (dog) {
+				PackageOverride(dog, false, done.package);
+				if (const auto keyword = TravelTarget(); keyword && !g_roam) {
+					dog->extraList.SetLinkedRef(nullptr, keyword);
+				}
+			}
+			logs::info("{}: {}", done.why, gone ? "he's gone" : there ? "he's at the player's feet" : "couldn't get all the way, so here");
+			if (!gone && done.then) {
+				done.then(dog);
+			}
+			g_approached = true;
+		}
+
+		void SitAndWhine(RE::Actor* a_dog)
+		{
+			Idles::Play(a_dog, Idles::kDogSit, "idleSitStart");
+			SoundLater(a_dog->GetFormID(), 800ms, kWhine);  // a hopeful whine while sitting
+		}
+
 		bool AskForFood(RE::Actor* a_dog)
 		{
 			if (!a_dog) {
@@ -2589,11 +3369,16 @@ namespace Canine::Actions
 			}
 			g_lastAsk = Clock::now().time_since_epoch().count();
 			Training::Did("beg");
-			Idles::Play(a_dog, Idles::kDogSit, "idleSitStart");
-			SoundLater(a_dog->GetFormID(), 800ms, kWhine);  // a hopeful whine while sitting
+			if (!ApproachPlayer(a_dog, SitAndWhine, "AskForFood")) {
+				SitAndWhine(a_dog);
+			}
 
 			std::thread([dog = a_dog->GetFormID(), asked = Clock::now(), session = Bridge::Session()] {
 				std::this_thread::sleep_for(kGiftMinDelay);
+				// He has to be at the player's feet before the menu opens (the approach ends itself within its timeout).
+				for (int i = 0; i < 60 && !g_approached; ++i) {
+					std::this_thread::sleep_for(250ms);
+				}
 				for (;;) {
 					const auto now = Clock::now();
 					const auto lineAt = Clock::time_point(Clock::duration(g_dogLineAt.load()));
@@ -2641,6 +3426,12 @@ namespace Canine::Actions
 			if (g_posing) {
 				// Lying in a pose already: switching to the sleep clips under him would snap him. The nap can come after.
 				logs::info("Nap: not while he's in a pose");
+				return false;
+			}
+			if (g_roaming || !g_approached || Singing()) {
+				// Another action is playing out (2026-11-26: a nap cut a carcass meal short, so it never fed him). It
+				// finishes first; tiredness asks again afterwards.
+				logs::info("Nap: not while he's busy ({})", Singing() ? "singing" : !g_approached ? "going over to beg" : "a roam is running");
 				return false;
 			}
 			EndRoam("nap");
@@ -2724,7 +3515,7 @@ namespace Canine::Actions
 				EndPose("he got up", false);
 				return;
 			}
-			if (player->GetPosition().GetDistance(g_pose->playerPos) > kPlayerMovedOn) {
+			if (PlayerOutOfReach(a_dog, player, kRestPlayerFar)) {
 				EndPose("you moved on", true);
 			} else if (now >= g_pose->until) {
 				EndPose("time's up", true);
@@ -2782,6 +3573,8 @@ namespace Canine::Actions
 		{
 			const auto dog = g_settled ? RE::TESForm::LookupByID<RE::Actor>(g_settled) : nullptr;
 			const auto slept = g_settled ? Clock::now() - g_asleepSince : Clock::duration::zero();
+			const bool wasAsleep = g_asleep.exchange(false);
+			SoundCues::SleepBreathing(nullptr, false);
 			g_napping = false;
 			g_lying = false;
 			g_settledLine.reset();
@@ -2800,6 +3593,30 @@ namespace Canine::Actions
 			if (a_why != std::string_view("gone")) {
 				Notify::About(g_napDog, a_why == std::string_view("he won't settle") ? "{} gives up on his nap." : "{} wakes from his nap.");
 			}
+			// The waking event (only if he had fallen asleep): what woke him, so whoever is near knows he's up.
+			if (wasAsleep && dog && SnapshotSettings().events) {
+				const std::string name = dog->GetDisplayFullName();
+				const auto        player = RE::PlayerCharacter::GetSingleton();
+				const std::string you = player && player->GetDisplayFullName() ? player->GetDisplayFullName() : "his person";
+				const std::string_view why(a_why);
+				std::string line;
+				if (why == "a fight") {
+					line = std::format("{} jolts awake at the sounds of a fight and scrambles to his feet.", name);
+				} else if (why == "you moved on") {
+					line = std::format("{} wakes as {} moves off, and gets up to follow.", name, you);
+				} else if (why == "petted") {
+					line = std::format("{} wakes at the touch of a hand.", name);
+				} else if (why == "fed") {
+					line = std::format("{} wakes to the smell of food.", name);
+				} else if (why == "spoken to") {
+					line = std::format("{} wakes and lifts his head.", name);
+				} else if (why == "he won't settle") {
+					line = std::format("{} can't settle and gets back up.", name);
+				} else {  // rested, time limit
+					line = std::format("{} wakes on his own, stretches and gets to his feet.", name);
+				}
+				Bridge::PostEvent(std::move(line), dog->GetFormID(), 0);
+			}
 			if (a_calm && dog && dog->Is3DLoaded()) {
 				SoundLater(dog->GetFormID(), 600ms, kShake);  // a good shake on getting up
 			}
@@ -2817,8 +3634,9 @@ namespace Canine::Actions
 			}
 			g_lastAffection = Clock::now().time_since_epoch().count();
 			Training::Did("seek_affection");
-			Idles::Play(a_dog, Idles::kDogSit, "idleSitStart");
-			SoundLater(a_dog->GetFormID(), 800ms, kWhine);
+			if (!ApproachPlayer(a_dog, SitAndWhine, "SeekAffection")) {
+				SitAndWhine(a_dog);
+			}
 			logs::info("Action SeekAffection");
 			return true;
 		}
@@ -2859,8 +3677,31 @@ namespace Canine::Actions
 		logs::info("Graph dump [{}]: {} variables; non-zero: {}", a_label, total, line);
 	}
 
-	void ScentAlert(RE::Actor* a_dog, bool a_threat, std::string_view a_where)
+	namespace
 	{
+		// After the scent sniff, as his head comes up: the warning stance with its husky growl, or a whine.
+		bool ScentGrowl(RE::Actor* a_dog)
+		{
+			if (a_dog && a_dog->Is3DLoaded()) {
+				Idles::Play(a_dog, kDogIdleWarn, "aggroWarning2Start");  // (no code 40 set: the vanilla clip, growl included)
+			}
+			return true;
+		}
+
+		bool ScentWhine(RE::Actor* a_dog)
+		{
+			if (a_dog && a_dog->Is3DLoaded()) {
+				PlaySound(a_dog, kWhine);
+			}
+			return true;
+		}
+	}
+
+	void ScentAlert(RE::Actor* a_dog, bool a_threat, bool a_close, std::string a_line, bool a_narrate)
+	{
+		if (SingingNow()) {
+			return;  // mid-song: the sniff would cut his howl off
+		}
 		if (a_threat) {
 			Runes::Light(Runes::Flare::kScent);
 		}
@@ -2868,14 +3709,16 @@ namespace Canine::Actions
 		if (!a_dog || !player || !a_dog->Is3DLoaded()) {
 			return;
 		}
-		if (a_threat) {
-			Idles::Play(a_dog, kDogIdleWarn, "aggroWarning2Start");  // the warning stance, with the husky growl (no code 40: vanilla)
-			Tell(a_dog, player, std::format("{} stops dead, nose in the air and hackles up, and lets out a low growl toward something {}.",
-				a_dog->GetDisplayFullName(), a_where));
+		// The sniff first (ground when it's close, air when it's farther), the growl or whine as his head comes up; if he
+		// can't sniff right now (sitting, mid-move), the growl or whine comes at once.
+		const auto then = a_threat ? ScentGrowl : ScentWhine;
+		if (a_close) {
+			GroundSniff(a_dog, "scent", then);
 		} else {
-			PlaySound(a_dog, kWhine);
-			Tell(a_dog, player, std::format("{}'s ears prick up and his nose works the air; he gives an eager little whine toward something {}.",
-				a_dog->GetDisplayFullName(), a_where));
+			AirSniff(a_dog, "scent", then);
+		}
+		if (SnapshotSettings().events) {
+			Bridge::PostEvent(std::move(a_line), a_dog->GetFormID(), player->GetFormID(), a_narrate);
 		}
 	}
 
@@ -3060,26 +3903,93 @@ namespace Canine::Actions
 		logs::info("Food list: {} items", count);
 	}
 
+	namespace
+	{
+		// SkyrimNet's params for a {"target": "..."} action, as a name. The model doesn't always answer in the schema's
+		// shape: besides {"target": "..."} it has sent the schema back filled in ({"properties": {"target": "..."}} or
+		// {"properties": {"target": {"description": "..."}}}).
+		// a_key's text from SkyrimNet's params; a_fallback when it isn't there (TargetParam: the raw params, since the
+		// model has sent a bare name; optional parameters: "").
+		std::string ParamText(const std::string& a_params, const char* a_key, std::string a_fallback)
+		{
+			std::string name = std::move(a_fallback);
+			try {
+				const auto json = nlohmann::json::parse(a_params);
+				const auto text = [](const nlohmann::json& a_value) -> std::string {
+					if (a_value.is_string()) {
+						return a_value.get<std::string>();
+					}
+					if (a_value.is_object()) {
+						for (const auto* key : { "value", "name", "description" }) {
+							if (const auto it = a_value.find(key); it != a_value.end() && it->is_string()) {
+								return it->get<std::string>();
+							}
+						}
+					}
+					return {};
+				};
+				std::string found;
+				if (json.is_string() && std::string_view(a_key) == "target") {
+					found = json.get<std::string>();
+				} else if (json.is_object()) {
+					if (const auto it = json.find(a_key); it != json.end()) {
+						found = text(*it);
+					}
+					if (const auto props = json.find("properties"); found.empty() && props != json.end() && props->is_object()) {
+						if (const auto it = props->find(a_key); it != props->end()) {
+							found = text(*it);
+						}
+					}
+				}
+				if (!found.empty()) {
+					name = found;
+				}
+			} catch (...) {
+			}
+			return name;
+		}
+
+		std::string TargetParam(const std::string& a_params)
+		{
+			return ParamText(a_params, "target", a_params);
+		}
+
+		bool ShakeWaterOn(RE::Actor* a_dog, const std::string& a_name);  // below, with Shake
+	}
+
 	std::vector<Spec> All()
 	{
 		return {
 			{ "AskForFood",
-				"Use when the dog is hungry and wants food from {{ player.name }}: he sits in front of them, whines hopefully and "
-				"waits while {{ player.name }} decides what to give him, if anything.",
+				"Use when the dog is hungry and wants a bite to eat from {{ player.name }}: he sits in front of them, whines "
+				"hopefully and waits to see what they'll give him. Being fed settles his hunger.",
 				[](RE::Actor* a_dog) {
 					const auto last = g_lastAsk.load();
 					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kAskCooldown;
 					return cooled && AtLeast(a_dog, Drive::kHunger, kHungryAt) && Calm(a_dog) && !Hurt(a_dog);
 				},
 				AskForFood },
+			{ "FindSphere",
+				"Use when {{ player.name }} asks the dog to go and find his sphere (the ball they throw for him), or when he "
+				"sets off for it himself: he goes to where it is, lying out in the world or tucked away in a container, near "
+				"or far, takes it in his jaws and brings it back to them wherever they are. If someone else is carrying it, "
+				"he leads {{ player.name }} to them instead.",
+				[](RE::Actor*) {
+					CDAPI_SphereV1 sphere{};
+					return Sphere::ApiGet(sphere) && !Errand::Active() && !g_napping && !g_downed &&
+					       (sphere.where == CDAPI_SPHERE_WORLD || sphere.where == CDAPI_SPHERE_CONTAINER || sphere.where == CDAPI_SPHERE_ACTOR);
+				},
+				[](RE::Actor*) { return Errand::StartFetchSphere(0, "dialogue") != 0; },
+				true },  // top level: an order to go and get it maps straight to it
 			{ "Nap",
-				"Only when the dog lies down to rest or sleep: he lies down on the ground nearby, curls up and dozes until something "
-				"stirs him or {{ player.name }} moves on. Not for greeting, playing, begging or seeking affection.",
-				[](RE::Actor* a_dog) { return !g_napping && AtLeast(a_dog, Drive::kTired, kTiredAt) && Calm(a_dog); },
+				"Use when the dog is tired and lies down to sleep: he curls up on the ground nearby and dozes until something "
+				"stirs him or {{ player.name }} moves on. Sleep is what restores him; lying down awake is one of the lying "
+				"poses.",
+				[](RE::Actor* a_dog) { return !g_napping && !g_roaming && g_approached && !Singing() && AtLeast(a_dog, Drive::kTired, kTiredAt) && Calm(a_dog); },
 				Nap },
 			{ "SeekAffection",
-				"Use when the dog wants attention or comfort from {{ player.name }}: he sits close, leans against their legs and "
-				"nudges a hand for a scratch.",
+				"Use when the dog wants attention, a scratch or comfort from {{ player.name }}: he sits close, leans against "
+				"their legs and nudges a hand, asking to be petted. Being petted is what settles his want for affection.",
 				// Any time he's calm, not only when lonely: a dog wants a scratch after a scare or a reunion whatever the
 				// need says. The need still decides how often the behavior loop asks for one on its own.
 				[](RE::Actor* a_dog) {
@@ -3089,21 +3999,35 @@ namespace Canine::Actions
 				},
 				SeekAffection },
 			{ "Play",
-				"Use when the dog is bursting with energy and wants to play: he races in wide, happy circles around "
-				"{{ player.name }}, barking, for a few moments.",
+				"Use when the dog is bursting with energy and wants a game: he races in wide, happy circles around {{ "
+				"player.name }}, barking, for a few moments. A good run that burns off much of his restlessness and tires him a "
+				"little.",
 				[](RE::Actor* a_dog) {
 					const auto tired = Drives::Peek(a_dog, Drive::kTired);
 					return !g_napping && !g_roaming && AtLeast(a_dog, Drive::kRestless, kPlayfulAt) && tired && *tired < kTooTiredToPlay && Calm(a_dog);
 				},
 				Play },
-			{ "Sniff",
-				"Use when the dog is restless or curious about someone nearby: he trots over to a person or animal close by, "
-				"sniffs them over, then comes back to {{ player.name }}.",
+			{ "SniffTarget",
+				"Use when the dog wants to smell one particular person, creature or thing nearby: someone he's curious about, a "
+				"body, a chest, a bedroll, a dropped pack. He trots over to it, sniffs it over closely, then comes back to "
+				"{{ player.name }}. It takes the edge off his restlessness.",
 				[](RE::Actor* a_dog) { return !g_napping && !g_roaming && AtLeast(a_dog, Drive::kRestless, kRestlessAt) && Calm(a_dog); },
-				Sniff },
+				nullptr, false,
+				R"({"type": "object", "properties": {"target": {"type": "string", "description": "Name of the person, creature or thing nearby he goes to smell; leave empty and he picks someone close"}}})",
+				[](RE::Actor* a_dog, const std::string& a_params) {
+					const std::string name = ParamText(a_params, "target", "");
+					logs::info("Action SniffTarget requested ({})", a_params);
+					SKSE::GetTaskInterface()->AddTask([id = a_dog->GetFormID(), name] {
+						if (const auto dog = RE::TESForm::LookupByID<RE::Actor>(id)) {
+							SniffNamed(dog, name);
+						}
+					});
+					return true;
+				} },
 			{ "WarmWithBodyHeat",
-				"Use when {{ player.name }} is cold, shivering or freezing and the dog presses close to warm or comfort them: he runs "
-				"over, leans his body against them and sticks close at their side, sharing his body heat for a while.",
+				"Use when {{ player.name }} is cold, shivering or freezing and the dog presses close to warm or comfort them: "
+				"he runs over, leans his body against them and sticks close at their side, sharing his body heat for a while. "
+				"His warmth eases their cold.",
 				[](RE::Actor* a_dog) {
 					const auto last = g_lastWarm.load();
 					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kWarmCooldown;
@@ -3111,8 +4035,9 @@ namespace Canine::Actions
 				},
 				Warm, true },
 			{ "Sing",
-				"Use when a bard is performing nearby and the dog joins in, because the music has him worked up or someone urges him to sing: he sits back and howls along with the "
-				"song, loud and off-key, for everyone to hear.",
+				"Use when a bard is performing nearby and the music has the dog worked up, or someone urges him to sing: he "
+				"sits back and howls along with the song, loud and off-key, for everyone to hear. It lets off some pent-up "
+				"energy.",
 				[](RE::Actor* a_dog) { return !g_napping && !g_roaming && SingReady(a_dog) && Calm(a_dog); },
 				Sing },
 			{ "AttackTarget",
@@ -3123,42 +4048,7 @@ namespace Canine::Actions
 				nullptr, true,
 				R"({"type": "object", "properties": {"target": {"type": "string", "description": "Name of the person or creature to attack"}}, "required": ["target"]})",
 				[](RE::Actor* a_dog, const std::string& a_params) {
-					// The model doesn't always answer in the schema's shape: besides {"target": "..."} it has sent the schema
-					// back filled in ({"properties": {"target": "..."}} or {"properties": {"target": {"description": "..."}}}).
-					std::string name = a_params;
-					try {
-						const auto json = nlohmann::json::parse(a_params);
-						const auto text = [](const nlohmann::json& a_value) -> std::string {
-							if (a_value.is_string()) {
-								return a_value.get<std::string>();
-							}
-							if (a_value.is_object()) {
-								for (const auto* key : { "value", "name", "description" }) {
-									if (const auto it = a_value.find(key); it != a_value.end() && it->is_string()) {
-										return it->get<std::string>();
-									}
-								}
-							}
-							return {};
-						};
-						std::string found;
-						if (json.is_string()) {
-							found = json.get<std::string>();
-						} else if (json.is_object()) {
-							if (const auto it = json.find("target"); it != json.end()) {
-								found = text(*it);
-							}
-							if (const auto props = json.find("properties"); found.empty() && props != json.end() && props->is_object()) {
-								if (const auto it = props->find("target"); it != props->end()) {
-									found = text(*it);
-								}
-							}
-						}
-						if (!found.empty()) {
-							name = found;
-						}
-					} catch (...) {
-					}
+					const std::string name = TargetParam(a_params);
 					logs::info("Action AttackTarget ({})", a_params);
 					SKSE::GetTaskInterface()->AddTask([id = a_dog->GetFormID(), name] {
 						if (const auto dog = RE::TESForm::LookupByID<RE::Actor>(id)) {
@@ -3168,41 +4058,46 @@ namespace Canine::Actions
 					return true;
 				} },
 			{ "Scavenge",
-				"Use when the dog is hungry and smells food lying about nearby, on the floor, a table or a plate: he trots over, "
-				"snaps it up and wolfs it down, whoever it belongs to.",
+				"Use when the dog is hungry and smells food lying about nearby, on the floor, a table or a plate: he trots "
+				"over, snaps it up and wolfs it down. A meal he finds himself, though taking someone's food is stealing.",
 				[](RE::Actor* a_dog) { return g_looseFood && FoodReady(a_dog) && Calm(a_dog); },
 				[](RE::Actor* a_dog) { return GroundSniff(a_dog, "scavenge", Scavenge); } },
 			{ "Snatch",
-				"Use when the dog is hungry and someone close by carries food: he sneaks up, noses into their pack and makes off "
-				"with something to eat.",
+				"Use when the dog is hungry and someone close by carries food: he sneaks up, noses into their pack and makes "
+				"off with something to eat. It fills his belly; from anyone but his own companion's pack, it's stealing.",
 				[](RE::Actor* a_dog) { return g_carriedFood && FoodReady(a_dog) && Calm(a_dog); },
 				Snatch },
 			{ "Hunt",
-				"Use when the dog is hungry or restless and goes after game he can smell nearby: he takes off after it, runs it "
-				"down and eats what he catches. Not for people, pets or farm animals.",
+				"Use when the dog sets off after game he smells nearby (an elk, a deer, a rabbit), because he is hungry or "
+				"bursting with energy or because {{ player.name }} tells him to hunt or chase it: he takes off after it, runs it "
+				"down and eats what he catches. Trotting or creeping off toward the game is this hunt, not travel. The chase "
+				"burns off all his pent-up energy and the kill makes a meal. Not for people, pets or farm animals.",
 				[](RE::Actor* a_dog) {
 					return PreyInReach() && !g_napping && !g_roaming && (AtLeast(a_dog, Drive::kHunger, kHuntHungry) || AtLeast(a_dog, Drive::kRestless, kPlayfulAt)) &&
 					       Calm(a_dog) && !Hurt(a_dog);
 				},
-				[](RE::Actor* a_dog) { return AirSniff(a_dog, "hunt", Hunt); } },
+				[](RE::Actor* a_dog) { return AirSniff(a_dog, "hunt", Hunt); },
+				true },  // top level: listed by name in his reply, so an order to hunt maps straight to it
 			{ "Fish",
-				"Use when the dog is hungry or restless and fish swim in the water close by (he's fond of salmon), or when someone "
-				"points out fish for him to catch: he splashes in "
-				"after one, swims it down, catches it in his jaws and eats it.",
+				"Use when the dog is hungry or restless and fish swim in the water close by (he's fond of salmon), or someone "
+				"points them out: he splashes in after one, swims it down, catches it and eats it. A meal and a long swim that "
+				"burns off much of his energy; it leaves him soaked and washes any smell out of his coat.",
 				[](RE::Actor* a_dog) {
 					return g_fishNear && FishCooled() && !g_napping && !g_posing && !g_roaming &&
 					       (AtLeast(a_dog, Drive::kHunger, kHuntHungry) || AtLeast(a_dog, Drive::kRestless, kPlayfulAt)) && Calm(a_dog) && !Hurt(a_dog);
 				},
 				Fish },
 			{ "EatCarcass",
-				"Use when the dog is hungry and a carcass lies close by: he goes over, lies down to it, tears into it and eats his fill.",
+				"Use when the dog is hungry and a carcass lies close by: he goes over, lies down to it, tears into it and eats "
+				"his fill. A proper meal.",
 				[](RE::Actor* a_dog) { return g_carcassNear && FoodReady(a_dog) && Calm(a_dog) && !Hurt(a_dog); },
 				[](RE::Actor* a_dog) { return GroundSniff(a_dog, "eat carcass", EatCarcass); } },
 			// The OAR poses as body language, so the model can pick the one that fits his mood. The lying ones aren't naps:
 			// he stays awake (eyes open, head turning to follow), holds the pose a while, then gets up.
 			{ "PlayBow",
-				"Use when the dog is happy, excited or wants {{ player.name }} to play with him: he drops into a play bow, front end "
-				"low with his forelegs stretched out wide, rump high, tail wagging hard, with an eager bark and a couple of whines.",
+				"Use when the dog is happy, excited or wants {{ player.name }} to play with him: he drops into a play bow, "
+				"front end low with his forelegs stretched out, rump high, tail wagging hard, with an eager bark and a couple "
+				"of whines. An invitation to a game, not the game itself.",
 				[](RE::Actor* a_dog) {
 					const auto last = g_lastBowTick.load();
 					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kBowAgain;
@@ -3219,8 +4114,9 @@ namespace Canine::Actions
 				},
 				[](RE::Actor* a_dog) { return Wiggle(a_dog, "dialogue"); } },
 			{ "Rollover",
-				"Use when the dog is playful, happy and relaxed, showing off or inviting fuss: he flops down on his side, rolls right "
-				"over onto his back with his legs loose in the air, rolls on over and scrambles back to his feet.",
+				"Use when the dog is playful, happy and relaxed, showing off or inviting fuss: he flops onto his side, rolls "
+				"right over onto his back with his legs loose in the air, and scrambles back to his feet. A clean roll for the "
+				"fun of it, not in anything; it lets off a little energy.",
 				[](RE::Actor* a_dog) {
 					const auto last = g_lastRollTick.load();
 					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kRollAgain;
@@ -3228,6 +4124,64 @@ namespace Canine::Actions
 					       !a_dog->AsActorState()->IsSwimming();
 				},
 				[](RE::Actor* a_dog) { return Rollover(a_dog, "dialogue"); } },
+			{ "RollInSomething",
+				"Use when the dog finds something dead on the ground and its strong smell draws him: he sniffs it, rubs his "
+				"cheek in it, flops down onto it and wriggles on his back to work the scent into his coat. The smell stays on "
+				"him for a good while, and people find it foul; a swim washes it out.",
+				[](RE::Actor* a_dog) {
+					const auto last = g_lastStinkTick.load();
+					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kStinkAgain;
+					return cooled && !g_napping && !g_posing && !g_roaming && !g_downed && Calm(a_dog) && !Hurt(a_dog) &&
+					       !a_dog->AsActorState()->IsSwimming();
+				},
+				nullptr, false,
+				R"({"type": "object", "properties": {"what": {"type": "string", "description": "The dead body he rolls in, by its name as listed nearby, e.g. the dead wolf"}}})",
+				[](RE::Actor* a_dog, const std::string& a_params) {
+					std::string what = ParamText(a_params, "what", "");
+					if (what.size() > 60) {
+						what.resize(60);
+					}
+					logs::info("Action RollInSomething requested ({})", a_params);
+					SKSE::GetTaskInterface()->AddTask([id = a_dog->GetFormID(), what] {
+						if (const auto dog = RE::TESForm::LookupByID<RE::Actor>(id)) {
+							StinkRoll(dog, "dialogue", what);
+						}
+					});
+					return true;
+				} },
+			{ "ShakeOff",
+				"Use when the dog's coat is wet or full of snow, or he just wants to shake himself off: he braces and shakes "
+				"from nose to tail, ears flapping and tail swinging. A good shake throws water out of a wet coat, a little "
+				"drier each time, and flings snow off; it doesn't shift a smell.",
+				[](RE::Actor* a_dog) {
+					const auto last = g_lastShakeTick.load();
+					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kShakeAgain;
+					return cooled && !g_napping && !g_posing && !g_roaming && !g_downed && Calm(a_dog) &&
+					       !a_dog->AsActorState()->IsSwimming();
+				},
+				[](RE::Actor* a_dog) { return Shake(a_dog, "dialogue", Wet()); } },
+			{ "ShakeWaterOn",
+				"Use when the dog's coat is wet and he goes over to someone nearby and shakes himself off right beside them, "
+				"showering them with water: a harmless way to show he's put out with them, or mischief in play. It dries him as "
+				"much as any shake.",
+				[](RE::Actor* a_dog) {
+					const auto last = g_lastShakeTick.load();
+					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kShakeAgain;
+					return cooled && Wet() && !g_napping && !g_posing && !g_roaming && !g_downed && Calm(a_dog) &&
+					       !a_dog->AsActorState()->IsSwimming();
+				},
+				nullptr, false,
+				R"({"type": "object", "properties": {"target": {"type": "string", "description": "Name of the person he shakes himself off beside"}}, "required": ["target"]})",
+				[](RE::Actor* a_dog, const std::string& a_params) {
+					const std::string name = TargetParam(a_params);
+					logs::info("Action ShakeWaterOn requested ({})", a_params);
+					SKSE::GetTaskInterface()->AddTask([id = a_dog->GetFormID(), name] {
+						if (const auto dog = RE::TESForm::LookupByID<RE::Actor>(id)) {
+							ShakeWaterOn(dog, name);
+						}
+					});
+					return true;
+				} },
 			{ "CuriousTilt",
 				"Use when something has the dog's close attention: a sound or sight he's watching that puzzles him, or someone "
 				"talking to him or near him whom he listens to intently, an odd or familiar word. He cocks his head to one side, "
@@ -3239,8 +4193,9 @@ namespace Canine::Actions
 				},
 				[](RE::Actor* a_dog) { return CuriousTilt(a_dog, "dialogue"); } },
 			{ "SniffGround",
-				"Use when a smell on the ground catches the dog's interest: tracks, a spill, a spot where something passed, or "
-				"something down there he's watching. He puts his nose to the ground and works the scent back and forth, sniffing hard.",
+				"Use when the dog is locating one particular scent close by: tracks, a spill, the spot where something passed or "
+				"lay, a trail he's picked up. He puts his nose to the ground where he stands and works the scent back and forth, "
+				"sniffing hard to pin it down. Smelling a particular person or thing up close is SniffTarget.",
 				[](RE::Actor* a_dog) {
 					const auto last = g_lastGroundSniffTick.load();
 					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kGroundSniffAgain;
@@ -3248,8 +4203,9 @@ namespace Canine::Actions
 				},
 				[](RE::Actor* a_dog) { return GroundSniff(a_dog, "dialogue"); } },
 			{ "SniffAir",
-				"Use when a scent on the breeze catches the dog's interest: game, smoke, cooking, a stranger or something he can't "
-				"see yet. He lifts his nose and samples the air in three sniffs, each one higher, trying to place it.",
+				"Use when the dog is picking up scents that may be far away, carried on the breeze: game, smoke, cooking, a "
+				"stranger, something out of sight. He lifts his nose and samples the air in three sniffs, each one higher, trying "
+				"to place where it comes from.",
 				[](RE::Actor* a_dog) {
 					const auto last = g_lastAirSniffTick.load();
 					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kAirSniffAgain;
@@ -3257,8 +4213,9 @@ namespace Canine::Actions
 				},
 				[](RE::Actor* a_dog) { return AirSniff(a_dog, "dialogue"); } },
 			{ "Sneeze",
-				"Use when something tickles the dog's nose: dust, pollen, smoke, pepper, a sharp smell, or when he's playful and "
-				"gives a little play sneeze. He sneezes once, sharply, gives his head a quick shake and carries on.",
+				"Use when an unpleasant smell gets up the dog's nose: smoke, rot, a harsh perfume or reek, strong spice, dust, or "
+				"when he's playful and gives a little play sneeze. He sneezes once, sharply, gives his head a quick shake and "
+				"carries on.",
 				[](RE::Actor* a_dog) {
 					const auto last = g_lastSneezeTick.load();
 					const bool cooled = last == 0 || Clock::now() - Clock::time_point(Clock::duration(last)) >= kSneezeAgain;
@@ -3338,8 +4295,9 @@ namespace Canine::Actions
 		if (a_behavior == "beg" && a_dog) {
 			// Like AskForFood without the gift menu: he asks, and the player answers if they like.
 			Training::Did("beg");
-			Idles::Play(a_dog, Idles::kDogSit, "idleSitStart");
-			SoundLater(a_dog->GetFormID(), 800ms, kWhine);
+			if (!ApproachPlayer(a_dog, SitAndWhine, "Beg")) {
+				SitAndWhine(a_dog);
+			}
 			return true;
 		}
 		return false;
@@ -3348,21 +4306,83 @@ namespace Canine::Actions
 	namespace
 	{
 		bool Sitting(RE::Actor* a_dog);  // below, with StandUpFirst
+		void UpdateSwimShake(RE::Actor* a_dog);     // below, with Shake
+		void UpdateWeatherShake(RE::Actor* a_dog);
+		void UpdateSplash();
+		struct Splash;
+		void Splashing(const Splash& a_job);
 	}
 	void UpdateStandFirst(RE::Actor* a_dog);  // below, with PlayBow and Wiggle
 	void UpdateSniffFirst(RE::Actor* a_dog);  // below, with GroundSniff
 
+	// Sneak walk (2026-11-20): actor value Variable09 = 1 swaps his walk clips for the crouched ones (OAR submod
+	// "Sneak walk"). On while you sneak and he's with you, and while he creeps up on loose food (Scavenge); off in a
+	// fight, while napping, and on his other runs (a hunt runs flat out at its target).
+	void UpdateSneak(RE::Actor* a_dog)
+	{
+		static int last = -1;
+		const auto owner = a_dog ? a_dog->AsActorValueOwner() : nullptr;
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!owner || !player) {
+			return;
+		}
+		const char* why = nullptr;
+		int         on = 0;
+		if (g_downed) {
+			// Downed (2026-11-24): 2 swaps his lie-down for the downed clips (OAR "Downed"), in a fight too.
+			why = "downed";
+			on = 2;
+		} else if (a_dog->IsInCombat() || player->IsInCombat() || g_napping) {
+			why = nullptr;
+		} else if (g_roam && g_roam->kind == RoamKind::kScavenge) {
+			why = "creeping up on food";
+		} else if (!g_roam && player->IsSneaking() && a_dog->GetPosition().GetDistance(player->GetPosition()) <= kSneakWithYou) {
+			why = "you're sneaking";
+		}
+		if (why && !on) {
+			on = 1;
+		}
+		if (on != last || owner->GetActorValue(kSneakValue) != static_cast<float>(on)) {
+			owner->SetActorValue(kSneakValue, static_cast<float>(on));
+			if (on != last) {
+				logs::info("Posture flag {} ({})", on, why ? why : "normal");
+			}
+			last = on;
+		}
+	}
+
 	void Process(RE::Actor* a_dog, bool, const Settings& a_settings)
 	{
+		// On a run-off he's on his way somewhere: none of the things he starts on his own (warming the player, being
+		// petted, play bows and rollovers, shaking off, stink rolls, lying poses) may stop him (2026-11-21: a rollover
+		// fired mid run-off). The greet stays: it's how he meets the player again.
+		const bool away = RunOff::Active() || Errand::Active();
+		g_dogSeen = a_dog ? a_dog->GetFormID() : 0;
 		ProcessRoam(a_dog);
+		ReturnHeldBall(a_dog);
+		SyncMouth(a_dog);
+		UpdateApproach(a_dog);
+		UpdateSneak(a_dog);
 		UpdateGreet(a_dog, a_settings);
-		UpdateWarm(a_dog);
+		if (!away) {
+			UpdateWarm(a_dog);
+		}
 		ScanFood(a_dog);
 		ScanHunt(a_dog);
-		ScanPetters(a_dog);
+		if (!away) {
+			ScanPetters(a_dog);
+		}
 		UpdateDowned(a_dog);
-		UpdatePlayBow(a_dog);
-		UpdatePose(a_dog);
+		if (!away) {
+			UpdatePlayBow(a_dog);
+			UpdateSwimShake(a_dog);
+			UpdateWeatherShake(a_dog);
+		}
+		Stink::Update(a_dog);  // keeps his smell fading while he's away too
+		UpdateSplash();
+		if (!away) {
+			UpdatePose(a_dog);
+		}
 		UpdateStandFirst(a_dog);
 		UpdateSniffFirst(a_dog);
 		if (!g_napping) {
@@ -3386,15 +4406,16 @@ namespace Canine::Actions
 		if (IsLying(a_dog) && (!g_downSince || *g_downSince < g_lastLayDown)) {
 			g_downSince = now;
 		}
-		const bool down = g_downSince && *g_downSince >= g_lastLayDown;
+		// ... and his body has to be down too: the flag can be set while he's still standing (see BodyDown).
+		const bool down = g_downSince && *g_downSince >= g_lastLayDown && BodyDown(a_dog);
 		g_lying = down;
 		if (!a_dog || a_dog->IsDead() || !player) {
 			why = "gone";
 		} else if (a_dog->IsInCombat() || player->IsInCombat()) {
 			why = "a fight";
-		} else if (player->GetPosition().GetDistance(g_napPlayerPos) > kPlayerMovedOn) {
+		} else if (PlayerOutOfReach(a_dog, player, kRestPlayerFar)) {
 			why = "you moved on";
-		} else if (Drives::Value(Drive::kTired) <= kRestedAt) {
+		} else if (Drives::Value(Drive::kTired) <= kRestedAt && !Sleep::LastForced()) {
 			why = "rested";
 		} else if (now - g_napStarted >= kMaxNap) {
 			why = "time limit";
@@ -3412,6 +4433,8 @@ namespace Canine::Actions
 				}
 				const bool wasSettled = g_settled != 0;
 				g_settled = 0;
+				g_asleep = false;
+				SoundCues::SleepBreathing(nullptr, false);
 				g_downSince.reset();
 				g_upSince.reset();
 				++g_relays;
@@ -3433,13 +4456,18 @@ namespace Canine::Actions
 					a_dog->EnableAI(false);
 					g_aiPaused = a_dog->GetFormID();
 				}
-				logs::info("Nap: he's lying down, settled, AI paused");
-				if (g_settledLine) {
-					const auto s = SnapshotSettings();
-					Bridge::PostEvent(std::move(*g_settledLine), a_dog->GetFormID(), 0, s.narrate);
-					g_settledLine.reset();
-					g_graceFrom = now;  // his sleepy reaction to it mustn't wake him
+				logs::info("Nap: he's lying down (chest {:.0f}), settled, AI paused", ChestHeight(a_dog));
+				g_asleep = true;
+				SoundCues::SleepBreathing(a_dog, true);
+				// Every nap gets its falling-asleep event once he's down (the behavior loop's own line if it started it),
+				// as an event, not a narration: nobody needs to react to a dog dozing off.
+				if (SnapshotSettings().events) {
+					std::string line = g_settledLine ? std::move(*g_settledLine) :
+					                                   std::format("{} curls up on the ground and falls asleep.", a_dog->GetDisplayFullName());
+					Bridge::PostEvent(std::move(line), a_dog->GetFormID(), 0);
+					g_graceFrom = now;  // a sleepy reaction to it mustn't wake him
 				}
+				g_settledLine.reset();
 			}
 		} else if (now - g_lastLayDown >= kSettleTime) {
 			// Up again while the player is still here (his follow AI picked a new idle, or an animation
@@ -3455,7 +4483,8 @@ namespace Canine::Actions
 					g_lastLayDown = now;
 					g_upSince.reset();
 					Idles::Play(a_dog, Idles::kDogLay, "idleLayStart");
-					logs::info("Nap: he got up, lying back down ({}/{})", g_relays, kMaxRelays);
+					logs::info("Nap: he's up (chest {:.0f}, lying flag {}), lying back down ({}/{})", ChestHeight(a_dog), IsLying(a_dog), g_relays,
+						kMaxRelays);
 				}
 			}
 		}
@@ -3474,10 +4503,26 @@ namespace Canine::Actions
 		constexpr auto       kStandSettle = 400ms;       // up this long first (the flag drops as the get-up starts)
 
 		// A play bow or wiggle asked for while he sat: he stands first, then it plays (UpdateStandFirst).
-		enum class Clip { kWiggle, kBow, kRoll };
+		enum class Clip { kWiggle, kBow, kRoll, kShakeDry, kShakeWet, kShakeSnow, kStink, kSing1, kSing2 };
 		const char* ClipName(Clip a_clip)
 		{
-			return a_clip == Clip::kBow ? "Play bow" : a_clip == Clip::kRoll ? "Rollover" : "Wiggle";
+			switch (a_clip) {
+			case Clip::kSing1:
+			case Clip::kSing2:
+				return "Sing";
+			case Clip::kBow:
+				return "Play bow";
+			case Clip::kRoll:
+				return "Rollover";
+			case Clip::kStink:
+				return "Stink roll";
+			case Clip::kShakeDry:
+			case Clip::kShakeWet:
+			case Clip::kShakeSnow:
+				return "Shake";
+			default:
+				return "Wiggle";
+			}
 		}
 
 		struct StandFirst
@@ -3561,10 +4606,87 @@ namespace Canine::Actions
 			return true;
 		}
 
+		// The sing clips (DogAnimKit build_sing.py): sing1 27.3 s, sing2 30.5 s, each timed to its own song, which the clip's
+		// SoundPlay.CanineDrivesSing<n> marker starts (SoundCues).
+		constexpr std::array<std::chrono::milliseconds, 3> kSingClip{ 0ms, 27450ms, 30650ms };
+
+		bool StartSing(RE::Actor* a_dog, const char* a_why, int a_song)
+		{
+			if (!Mood::Sing(a_dog, a_song, kSingClip[static_cast<std::size_t>(a_song)])) {
+				return false;
+			}
+			Idles::Play(a_dog, kDogIdleWarn, "aggroWarning2Start");
+			g_singUntil = (Clock::now() + kSingClip[static_cast<std::size_t>(a_song)]).time_since_epoch().count();
+			logs::info("Sing: song {} ({})", a_song, a_why);
+			return true;
+		}
+
+		bool StartStinkRoll(RE::Actor* a_dog, const char* a_why)
+		{
+			if (!Mood::StinkRoll(a_dog, kStinkClip)) {  // the code first: OAR picks the clip as the idle starts
+				return false;
+			}
+			Idles::Play(a_dog, kDogIdleWarn, "aggroWarning2Start");
+			g_lastStinkTick = Clock::now().time_since_epoch().count();
+			const std::string what = std::exchange(g_stinkWhat, std::string());
+			Stink::Rolled(what);
+			Training::Did("stinkroll");
+			const auto s = SnapshotSettings();
+			Drives::Adjust(Drive::kRestless, -kRollRelief, s);
+			if (s.events) {
+				const char* name = a_dog->GetDisplayFullName();
+				Bridge::PostEvent(std::format("{} sniffs hard at {} on the ground, rubs his cheek in it, then throws himself down onto "
+											  "it and rolls, wriggling on his back and working it into his coat before scrambling up.",
+										  name, what.empty() ? "something" : what),
+					a_dog->GetFormID(), 0);
+			}
+			logs::info("Stink roll ({}{}{})", a_why, what.empty() ? "" : ", in ", what);
+			return true;
+		}
+
+		bool StartShake(RE::Actor* a_dog, const char* a_why, bool a_wet, bool a_snow = false)
+		{
+			if (!Mood::Shake(a_dog, a_wet, kShakeClip)) {  // the code first: OAR picks the clip as the idle starts
+				return false;
+			}
+			Idles::Play(a_dog, kDogIdleWarn, "aggroWarning2Start");
+			g_lastShakeTick = Clock::now().time_since_epoch().count();
+			int stage = g_wetStage.load();
+			if (a_wet) {
+				stage = (std::max)(stage, 2);  // (a debug 'shake wet' when he's dry: a damp one)
+				g_wetStage = stage - 1;        // a stage of water out
+				g_wetStageAt = Clock::now();
+				g_rainSoak = 0.0;
+				g_rainSoakNeed = 0.0;
+				g_shakeDue.reset();
+			}
+			// the event waits for the spray, so it can say who got wet
+			g_splash = Splash{ a_dog->GetFormID(), a_wet ? Coat::kWet : a_snow ? Coat::kSnow : Coat::kDry, Clock::now() + kSplashFallback, stage,
+				std::exchange(g_shakeMark, 0) };
+			logs::info("Shake ({}, {}{})", a_why, a_wet ? "wet" : a_snow ? "snow" : "dry",
+				a_wet ? std::format(", stage {} -> {}", stage, stage - 1) : "");
+			return true;
+		}
+
 		bool StartClip(RE::Actor* a_dog, Clip a_clip, const char* a_why)
 		{
-			return a_clip == Clip::kBow ? StartPlayBow(a_dog, a_why) : a_clip == Clip::kRoll ? StartRollover(a_dog, a_why) :
-			                                                                                   StartWiggle(a_dog, a_why);
+			switch (a_clip) {
+			case Clip::kBow:
+				return StartPlayBow(a_dog, a_why);
+			case Clip::kRoll:
+				return StartRollover(a_dog, a_why);
+			case Clip::kStink:
+				return StartStinkRoll(a_dog, a_why);
+			case Clip::kSing1:
+			case Clip::kSing2:
+				return StartSing(a_dog, a_why, a_clip == Clip::kSing2 ? 2 : 1);
+			case Clip::kShakeDry:
+			case Clip::kShakeWet:
+			case Clip::kShakeSnow:
+				return StartShake(a_dog, a_why, a_clip == Clip::kShakeWet, a_clip == Clip::kShakeSnow);
+			default:
+				return StartWiggle(a_dog, a_why);
+			}
 		}
 	}
 
@@ -3646,6 +4768,664 @@ namespace Canine::Actions
 			return false;
 		}
 		return Sitting(a_dog) ? StandUpFirst(a_dog, Clip::kRoll, a_why) : StartRollover(a_dog, a_why);
+	}
+
+	namespace
+	{
+		// Words in what he means to roll in that name the thing itself (not "a pile of", "dead", "rotten" ...), each with
+		// the names it goes by in game ("fish" is a salmon or a slaughterfish lying there).
+		std::vector<std::string> StinkWords(std::string_view a_what)
+		{
+			static const std::set<std::string, std::less<>> kFiller{ "a", "an", "the", "of", "some", "pile", "heap", "bit", "bits",
+				"lump", "patch", "something", "dead", "rotten", "rotting", "old", "smelly", "foul", "stinking", "stinky", "in",
+				"his", "its", "fresh", "big", "small", "nasty", "disgusting", "putrid", "decaying", "decomposing", "remains" };
+			static const std::map<std::string, std::vector<std::string>, std::less<>> kAlso{
+				{ "fish", { "salmon", "slaughterfish", "carp", "perch", "trout", "char", "pike", "fish" } },
+				{ "deer", { "deer", "elk", "stag", "doe" } },
+				{ "meat", { "meat", "flesh" } },
+				{ "corpse", {} }, { "carcass", {} }, { "body", {} }, { "carrion", {} } };
+			std::vector<std::string> out;
+			std::string word;
+			auto flush = [&] {
+				if (word.size() >= 3 && !kFiller.contains(word)) {
+					if (const auto it = kAlso.find(word); it != kAlso.end()) {
+						out.insert(out.end(), it->second.begin(), it->second.end());
+					} else {
+						out.push_back(word);
+						if (word.back() == 's') {
+							out.push_back(word.substr(0, word.size() - 1));   // "rats" -> "rat"
+						}
+					}
+				}
+				word.clear();
+			};
+			for (const char c : a_what) {
+				if (std::isalpha(static_cast<unsigned char>(c))) {
+					word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+				} else {
+					flush();
+				}
+			}
+			flush();
+			return out;
+		}
+
+		bool MeansABody(std::string_view a_what)
+		{
+			std::string w(a_what);
+			std::ranges::transform(w, w.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			for (const auto* k : { "dead", "carcass", "corpse", "body", "carrion", "remains", "rotting" }) {
+				if (w.find(k) != std::string::npos) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// The thing he means, near him on his floor: a reference whose name has one of the words (nearest first), else
+		// for a body the nearest dead one. nullptr: nothing by that name here (he rolls where he stands).
+		RE::TESObjectREFR* FindStinkSpot(RE::Actor* a_dog, std::string_view a_what)
+		{
+			const auto tes = RE::TES::GetSingleton();
+			if (!tes || a_what.empty()) {
+				return nullptr;
+			}
+			const auto words = StinkWords(a_what);
+			const bool body = MeansABody(a_what);
+			const auto center = a_dog->GetPosition();
+			RE::TESObjectREFR* named = nullptr;
+			RE::TESObjectREFR* dead = nullptr;
+			float namedAt = kStinkRange, deadAt = kStinkRange;
+			tes->ForEachReferenceInRange(a_dog, kStinkRange, [&](RE::TESObjectREFR* a_ref) {
+				if (!a_ref || a_ref == a_dog || a_ref->IsPlayerRef() || a_ref->IsDisabled() || a_ref->IsDeleted() || !a_ref->Is3DLoaded() ||
+					std::abs(a_ref->GetPosition().z - center.z) > kRouteFloor) {
+					return RE::BSContainer::ForEachResult::kContinue;
+				}
+				const auto actor = a_ref->As<RE::Actor>();
+				if (actor && (!actor->IsDead() || Combat::IsChild(actor))) {
+					return RE::BSContainer::ForEachResult::kContinue;   // the living (and children, ever) aren't something to roll in
+				}
+				const float d = a_ref->GetPosition().GetDistance(center);
+				if (actor && body && d < deadAt) {
+					dead = a_ref;
+					deadAt = d;
+				}
+				const char* raw = a_ref->GetDisplayFullName();
+				if (!raw || !*raw || d >= namedAt) {
+					return RE::BSContainer::ForEachResult::kContinue;
+				}
+				std::string name(raw);
+				std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				if (std::ranges::any_of(words, [&](const std::string& w) { return name.find(w) != std::string::npos; })) {
+					named = a_ref;
+					namedAt = d;
+				}
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+			return named ? named : dead;
+		}
+
+		// Game thread: the named thing is near but not under his nose: he walks over on the run package (as Scavenge
+		// does) and the roll starts once he's there. False: roll where he stands.
+		bool StinkWalk(RE::Actor* a_dog)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto keyword = TravelTarget();
+			if (g_stinkWhat.empty() || !player || g_roam || !RunPackage() || !keyword) {
+				return false;
+			}
+			const auto spot = FindStinkSpot(a_dog, g_stinkWhat);
+			if (!spot) {
+				logs::info("Stink roll: no {} near him; he rolls where he is", g_stinkWhat);
+				return false;
+			}
+			const float d = a_dog->GetPosition().GetDistance(spot->GetPosition());
+			if (d <= kStinkReach) {
+				logs::info("Stink roll: the {} is right here ({:.0f} units)", spot->GetDisplayFullName(), d);
+				return false;
+			}
+			a_dog->extraList.SetLinkedRef(spot, keyword);
+			PackageOverride(a_dog, true);
+			g_roam = Roam{ RoamKind::kStink, a_dog->GetFormID(), spot->GetFormID(), Clock::now() + kSniffReach, player->GetPosition() };
+			g_roam->closest = d;
+			g_roam->closestAt = Clock::now();
+			g_roaming = true;
+			g_roamStill = false;
+			logs::info("Stink roll: off to the {} ({:.0f} units away) for {}", spot->GetDisplayFullName(), d, g_stinkWhat);
+			return true;
+		}
+	}
+
+	bool StinkRoll(RE::Actor* a_dog, const char* a_why, std::string a_what)
+	{
+		if (!a_dog || !a_dog->Is3DLoaded() || a_dog->IsDead() || g_napping || g_posing || g_downed || g_roam || IsLying(a_dog) ||
+			a_dog->IsInCombat() || a_dog->AsActorState()->IsSwimming()) {
+			logs::info("Stink roll ({}): not now (napping, lying, down, busy, fighting, swimming or not loaded)", a_why);
+			return false;
+		}
+		if (const auto last = g_lastStinkTick.load(); last && Clock::now() - Clock::time_point(Clock::duration(last)) < kStinkAgain) {
+			logs::info("Stink roll ({}): not again so soon", a_why);
+			return false;
+		}
+		g_stinkWhat = std::move(a_what);
+		if (StinkWalk(a_dog)) {  // (see StinkRoll above for why he walks first)
+			return true;   // over to it first; the roll starts when he's there (ProcessStink)
+		}
+		return Sitting(a_dog) ? StandUpFirst(a_dog, Clip::kStink, a_why) : StartStinkRoll(a_dog, a_why);
+	}
+
+	namespace
+	{
+		// Game thread: one of his two songs (a_song 1 or 2; 0 = either, at random), the clip timed to it. From a sit he
+		// stands first (the clip starts standing and sits down itself).
+		bool SingNow(RE::Actor* a_dog, int a_song, const char* a_why)
+		{
+			if (!a_dog || !a_dog->Is3DLoaded() || a_dog->IsDead() || g_napping || g_posing || g_downed || g_roam || IsLying(a_dog) ||
+				a_dog->IsInCombat() || a_dog->AsActorState()->IsSwimming() || SingingNow()) {
+				logs::info("Sing ({}): not now (napping, lying, down, busy, fighting, swimming, already singing or not loaded)", a_why);
+				return false;
+			}
+			const int song = a_song == 1 || a_song == 2 ? a_song : std::uniform_int_distribution<int>(1, 2)(Random());
+			const auto clip = song == 2 ? Clip::kSing2 : Clip::kSing1;
+			return Sitting(a_dog) ? StandUpFirst(a_dog, clip, a_why) : StartSing(a_dog, a_why, song);
+		}
+	}
+
+	bool SingTest(RE::Actor* a_dog, int a_song)
+	{
+		return SingNow(a_dog, a_song, "debug.set");
+	}
+
+	bool Singing()
+	{
+		return SingingNow();
+	}
+
+	namespace
+	{
+		// Game thread, every tick while he walks over: there -> the roll; anything else ends it quietly (no roll).
+		void ProcessStink(RE::Actor* a_dog)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto spot = RE::TESForm::LookupByID<RE::TESObjectREFR>(g_roam->target);
+			const char* why = nullptr;
+			if (!a_dog || a_dog->GetFormID() != g_roam->dog || a_dog->IsDead() || !a_dog->Is3DLoaded() || !player) {
+				why = "gone";
+			} else if (a_dog->IsInCombat() || player->IsInCombat()) {
+				why = "a fight";
+			} else if (!spot || spot->IsDisabled() || spot->IsDeleted() || !spot->GetParentCell()) {
+				why = "it's gone";
+			} else if (Clock::now() - g_roam->closestAt >= kNoHeadway) {
+				why = "can't get to it";
+			} else if (Clock::now() >= g_roam->until) {
+				why = "couldn't reach it";
+			}
+			if (why) {
+				g_stinkWhat.clear();
+				EndRoam(why);
+				return;
+			}
+			const float d = a_dog->GetPosition().GetDistance(spot->GetPosition());
+			if (d <= g_roam->closest - kHeadway) {
+				g_roam->closest = d;
+				g_roam->closestAt = Clock::now();
+			}
+			const bool stalledNear = d <= kStinkStalled && Clock::now() - g_roam->closestAt >= 2s;
+			if (d > kStinkReach && !stalledNear) {
+				return;
+			}
+			logs::info("Stink roll: at the {} ({:.0f} units)", spot->GetDisplayFullName(), d);
+			g_roam->arrived = true;
+			EndRoam("done");
+			if (!StartStinkRoll(a_dog, "at it")) {
+				g_stinkWhat.clear();
+			}
+		}
+	}
+
+	namespace
+	{
+		// Why he can't shake right now ("" = he can).
+		const char* ShakeBlocked(RE::Actor* a_dog)
+		{
+			if (!a_dog || !a_dog->Is3DLoaded() || a_dog->IsDead()) {
+				return "not loaded";
+			}
+			if (g_napping || g_posing || g_downed || IsLying(a_dog)) {
+				return "napping, lying or down";
+			}
+			if (a_dog->IsInCombat()) {
+				return "fighting";
+			}
+			if (a_dog->AsActorState()->IsSwimming()) {
+				return "swimming";
+			}
+			if (a_dog->IsInMidair()) {
+				return "in the air";
+			}
+			return "";
+		}
+	}
+
+	bool Wet()
+	{
+		return g_wetStage.load() >= 2;
+	}
+
+	bool ShakeAt(RE::Actor* a_dog, const std::string& a_name)
+	{
+		return ShakeWaterOn(a_dog, a_name);
+	}
+
+	bool SniffAt(RE::Actor* a_dog, const std::string& a_name)
+	{
+		return SniffNamed(a_dog, a_name);
+	}
+
+	int WetStage()
+	{
+		return g_wetStage.load();
+	}
+
+	void SetWetStage(int a_stage)
+	{
+		a_stage = std::clamp(a_stage, 1, 4);
+		g_wetStage = a_stage;
+		g_wetStageAt = Clock::now();
+		g_rainSoak = 0.0;
+		g_rainSoakNeed = 0.0;
+		if (a_stage == 4) {
+			g_shakeDue = Clock::now() + 5s;
+			g_shakeDueWhy = "soaked (debug)";
+		} else {
+			g_shakeDue.reset();
+		}
+		logs::info("Wet: stage set to {}{}", a_stage, a_stage == 4 ? ", a shake in 5 s" : "");
+	}
+
+	void ShakeMarker(RE::FormID a_dog)
+	{
+		if (!g_splash || g_splash->dog != a_dog) {
+			return;
+		}
+		const auto job = *g_splash;
+		g_splash.reset();
+		Splashing(job);
+	}
+
+	std::string SleepFact(std::string_view a_name)
+	{
+		return g_asleep.load() ? std::format("{} is asleep, curled up on the ground and dozing.", a_name) : std::string();
+	}
+
+	std::string WetFact(std::string_view a_name)
+	{
+		std::string out;
+		switch (g_wetStage.load()) {
+		case 4:
+			out = std::format("{}'s coat is completely soaked, water streaming from his fur; a good shake would throw most of it off.", a_name);
+			break;
+		case 3:
+			out = std::format("{}'s coat is uncomfortably wet, heavy and dripping; a shake would get some of it out, and the rest will "
+							  "take a while to dry.", a_name);
+			break;
+		case 2:
+			out = std::format("{}'s fur is slightly damp; it will dry on its own before long.", a_name);
+			break;
+		default:
+			out = std::format("{}'s coat is dry.", a_name);
+			break;
+		}
+		if (g_snowInCoat.load()) {
+			out += std::format(" There is snow caught in {}'s coat; a shake would fling it off.", a_name);
+		}
+		return out;
+	}
+
+	bool Shake(RE::Actor* a_dog, const char* a_why, bool a_wet, bool a_snow)
+	{
+		if (const char* why = ShakeBlocked(a_dog); *why) {
+			logs::info("Shake ({}): not now ({})", a_why, why);
+			return false;
+		}
+		if (const auto last = g_lastShakeTick.load(); last && Clock::now() - Clock::time_point(Clock::duration(last)) < kShakeAgain) {
+			logs::info("Shake ({}): not again so soon", a_why);
+			return false;
+		}
+		const auto clip = a_wet ? Clip::kShakeWet : a_snow ? Clip::kShakeSnow : Clip::kShakeDry;
+		return Sitting(a_dog) ? StandUpFirst(a_dog, clip, a_why) : StartShake(a_dog, a_why, a_wet, a_snow);
+	}
+
+	namespace
+	{
+		bool Busy(RE::Actor* a_dog)
+		{
+			return g_roam || g_standFirst || a_dog->IsMoving() || (g_lastShakeTick.load() &&
+				Clock::now() - Clock::time_point(Clock::duration(g_lastShakeTick.load())) < kShakeAgain);
+		}
+
+		std::string ListNames(const std::vector<RE::Actor*>& a_actors)
+		{
+			std::string out;
+			for (std::size_t i = 0; i < a_actors.size(); ++i) {
+				const char* name = a_actors[i]->GetDisplayFullName();
+				out += (i == 0 ? "" : i + 1 == a_actors.size() ? " and " : ", ") + std::string(name && *name ? name : "someone");
+			}
+			return out;
+		}
+
+		// Game thread: one burst of spray at his feet (the mesh lifts it to his coat).
+		void SprayBurst(RE::FormID a_dog, int a_n, int a_of, bool a_snow)
+		{
+			const auto dog = RE::TESForm::LookupByID<RE::Actor>(a_dog);
+			const auto cell = dog ? dog->GetParentCell() : nullptr;
+			if (!dog || !dog->Is3DLoaded() || !cell) {
+				return;
+			}
+			const RE::NiPoint3 rotation{ 0.0f, 0.0f, dog->GetAngleZ() };
+			// flags 7: as the game's own impact effects spawn their models
+			const auto fx = RE::BSTempEffectParticle::Spawn(cell, kSprayLasts, a_snow ? kSnowSprayModel : kSprayModel, rotation, dog->GetPosition(), 1.0f, 7,
+				nullptr);
+			logs::info("Shake: {} burst {}/{} {}", a_snow ? "snow" : "spray", a_n, a_of, fx ? "spawned" : "did NOT spawn");
+		}
+
+		void StartSpray(RE::FormID a_dog, int a_bursts, bool a_snow)
+		{
+			SprayBurst(a_dog, 1, a_bursts, a_snow);
+			for (int n = 2; n <= a_bursts; ++n) {
+				std::thread([a_dog, n, a_bursts, a_snow] {
+					std::this_thread::sleep_for(kSprayEvery * (n - 1));
+					SKSE::GetTaskInterface()->AddTask([a_dog, n, a_bursts, a_snow] { SprayBurst(a_dog, n, a_bursts, a_snow); });
+				}).detach();
+			}
+		}
+
+		// Game thread: the spray flies (the clip's ShakeStart marker, or the tick's fallback if it never came): the
+		// bursts start, and the shake's event names whoever is close enough to get it.
+		void Splashing(const Splash& a_job)
+		{
+			const auto dog = RE::TESForm::LookupByID<RE::Actor>(a_job.dog);
+			if (!dog || !dog->Is3DLoaded()) {
+				return;
+			}
+			// soaked: three bursts, wet: two, damp: one
+			const int bursts = a_job.coat == Coat::kWet ? std::clamp(a_job.stage - 1, 1, kSprayBursts) : kSprayBursts;
+			if (a_job.coat != Coat::kDry) {
+				StartSpray(a_job.dog, bursts, a_job.coat == Coat::kSnow);
+			}
+			if (a_job.coat == Coat::kSnow) {
+				g_snowInCoat = false;
+			}
+			const auto s = SnapshotSettings();
+			if (!s.events) {
+				return;  // the spray, but no event
+			}
+			const auto job = a_job;
+			const char* name = dog->GetDisplayFullName();
+			std::vector<RE::Actor*> reach;
+			if (job.coat != Coat::kDry) {
+				reach = NearbyActors(dog, kSplashRange, true);
+				// ShakeWaterOn: the one he went over to gets it even standing a little farther out
+				if (const auto mark = job.mark ? RE::TESForm::LookupByID<RE::Actor>(job.mark) : nullptr;
+					mark && mark != dog && !mark->IsDead() && std::ranges::find(reach, mark) == reach.end() &&
+					mark->GetPosition().GetDistance(dog->GetPosition()) <= kShakeAtMarkReach) {
+					reach.push_back(mark);
+				}
+				// the one he went over to first, then the player (the one the line is usually about), then by distance
+				std::ranges::sort(reach, {}, [&](RE::Actor* a) {
+					return a->GetFormID() == job.mark ? -2.0f : a->IsPlayerRef() ? -1.0f : a->GetPosition().GetDistance(dog->GetPosition());
+				});
+			}
+			std::string line;
+			if (job.coat == Coat::kWet && job.stage >= 4) {
+				line = reach.empty() ? std::format("{} braces and shakes himself off from nose to tail, water flying from his soaked coat.", name) :
+				                      std::format("{} braces and shakes himself off from nose to tail, drenching {} with water from his soaked coat.", name, ListNames(reach));
+			} else if (job.coat == Coat::kWet && job.stage == 3) {
+				line = reach.empty() ? std::format("{} braces and shakes himself off from nose to tail, water spraying from his coat.", name) :
+				                      std::format("{} braces and shakes himself off from nose to tail, sending water spraying over {}.", name, ListNames(reach));
+			} else if (job.coat == Coat::kWet) {
+				line = reach.empty() ? std::format("{} gives himself a quick shake, flicking the last damp out of his fur.", name) :
+				                      std::format("{} gives himself a quick shake, flicking a scatter of droplets over {}.", name, ListNames(reach));
+			} else if (job.coat == Coat::kSnow) {
+				line = reach.empty() ? std::format("{} braces and shakes the snow from his coat, nose to tail.", name) :
+				                      std::format("{} braces and shakes the snow from his coat, flinging it over {}.", name, ListNames(reach));
+			} else {
+				line = std::format("{} braces and gives himself a good shake from nose to tail, ears flapping.", name);
+			}
+			// As a narration (setting), from the nearest person who got wet, so they react; you alone: an event, as always.
+			const auto npc = std::ranges::find_if(reach, [](RE::Actor* a) { return !a->IsPlayerRef(); });
+			const bool narrate = s.shakeNarrate && npc != reach.end();
+			if (narrate) {
+				Bridge::PostEvent(line, (*npc)->GetFormID(), dog->GetFormID(), true);
+			} else {
+				Bridge::PostEvent(line, dog->GetFormID(), reach.empty() ? 0 : reach.front()->GetFormID());
+			}
+			logs::info("Shake: {} ({} in reach){}", job.coat == Coat::kWet ? "water flies" : job.coat == Coat::kSnow ? "snow flies" : "a dry shake",
+				reach.size(), narrate ? std::format(", narrated from {}", (*npc)->GetDisplayFullName()) : "");
+		}
+
+		// Game thread, every tick: the fallback if the clip's marker never came.
+		void UpdateSplash()
+		{
+			if (!g_splash || Clock::now() < g_splash->due) {
+				return;
+			}
+			const auto job = *g_splash;
+			g_splash.reset();
+			logs::info("Shake: the clip's spray marker didn't come, sprayed on the timer");
+			Splashing(job);
+		}
+
+		// Game thread, every tick: the swim soaks him through (stage 4) and, out of the water again, schedules the shake;
+		// a due shake (after a swim or a soaking in the rain) goes as soon as he's able, unless he's dried below 4 first.
+		void UpdateSwimShake(RE::Actor* a_dog)
+		{
+			if (!a_dog || !a_dog->Is3DLoaded()) {
+				return;
+			}
+			const auto now = Clock::now();
+			const bool swimming = a_dog->AsActorState()->IsSwimming();
+			if (swimming) {
+				if (g_shakeDue) {
+					logs::info("Shake: back in the water, the shake waits until he's out again");
+				}
+				g_shakeDue.reset();
+				if (g_wetStage.load() != 4) {
+					logs::info("Wet: in the water, stage {} -> 4", g_wetStage.load());
+				}
+				g_wetStage = 4;
+				g_wetStageAt = now;
+			} else if (g_wasSwimming) {
+				const int wait = std::uniform_int_distribution<int>(kAfterSwimMin, kAfterSwimMax)(Random());
+				g_shakeDue = now + std::chrono::seconds(wait);
+				g_shakeDueWhy = "after a swim";
+				g_wetStageAt = now;
+				logs::info("Shake: out of the water, soaked; a shake in {} s", wait);
+			}
+			g_wasSwimming = swimming;
+			if (!g_shakeDue || now < *g_shakeDue) {
+				return;
+			}
+			if (g_wetStage.load() < 4) {
+				logs::info("Shake: he's dried below soaked; the shake is his own choice now");
+				g_shakeDue.reset();
+				return;
+			}
+			if (*ShakeBlocked(a_dog) || Busy(a_dog)) {
+				return;  // held: tried again next tick
+			}
+			Shake(a_dog, g_shakeDueWhy, true);
+		}
+
+		// Game thread: every few seconds. Rain wets him a stage at a time (outdoors in it); out of rain and water he dries a
+		// stage at a time. Snow in his coat brings a snow shake now and then.
+		void UpdateWeatherShake(RE::Actor* a_dog)
+		{
+			const auto now = Clock::now();
+			if (!a_dog || !a_dog->Is3DLoaded() || now < g_nextWeatherCheck) {
+				return;
+			}
+			const double step = std::chrono::duration<double>(kWeatherCheck).count();
+			g_nextWeatherCheck = now + kWeatherCheck;
+			const auto cell = a_dog->GetParentCell();
+			const auto sky = RE::Sky::GetSingleton();
+			const auto weather = sky ? sky->currentWeather : nullptr;
+			const bool outdoors = cell && !cell->IsInteriorCell();
+			// mid-change between weathers counts once the new one is more than half in
+			const bool settled = sky && sky->currentWeatherPct >= 0.5f;
+			const bool rain = outdoors && settled && weather && weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy);
+			const bool snow = outdoors && settled && weather && weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow);
+			const bool swimming = a_dog->AsActorState()->IsSwimming();
+
+			// his coat
+			int stage = g_wetStage.load();
+			if (rain && !swimming) {
+				g_wetStageAt = now;  // no drying while it rains on him
+				if (stage < 4) {
+					if (g_rainSoakNeed <= 0.0) {
+						g_rainSoakNeed = stage == 1 ? 45.0 : stage == 2 ? 120.0 : std::uniform_real_distribution<double>(180.0, 300.0)(Random());
+					}
+					g_rainSoak += step;
+					if (g_rainSoak >= g_rainSoakNeed) {
+						g_wetStage = ++stage;
+						g_rainSoak = 0.0;
+						g_rainSoakNeed = 0.0;
+						logs::info("Wet: the rain, stage {} -> {}", stage - 1, stage);
+						if (stage == 4 && !g_shakeDue) {
+							const int wait = std::uniform_int_distribution<int>(kAfterRainMin, kAfterRainMax)(Random());
+							g_shakeDue = now + std::chrono::seconds(wait);
+							g_shakeDueWhy = "soaked by the rain";
+							logs::info("Shake: soaked through by the rain; a shake in {} s", wait);
+						}
+					}
+				}
+			} else if (!swimming && stage > 1 &&
+			           now - g_wetStageAt >= std::chrono::seconds(kDryAfter[static_cast<std::size_t>(stage)])) {
+				g_wetStage = --stage;
+				g_wetStageAt = now;
+				g_rainSoak = 0.0;
+				g_rainSoakNeed = 0.0;
+				logs::info("Wet: drying off, stage {} -> {}", stage + 1, stage);
+			}
+
+			// snow
+			if (snow) {
+				g_weatherExposed += step;
+			} else {
+				g_weatherExposed = (std::max)(0.0, g_weatherExposed - 2.0 * step);  // melts out twice as fast as it builds up
+			}
+			g_snowInCoat = snow ? g_weatherExposed >= 30.0 : (g_snowInCoat.load() && g_weatherExposed > 0.0);
+			if (g_weatherNeed <= 0.0) {
+				g_weatherNeed = std::uniform_real_distribution<double>(120.0, 240.0)(Random());
+			}
+			if (!snow || g_weatherExposed < g_weatherNeed || now < g_nextWeatherShake || *ShakeBlocked(a_dog) || Busy(a_dog) ||
+				g_napping) {
+				return;
+			}
+			// (wet as well: the wet shake, which flings the snow too)
+			if (Shake(a_dog, "in the snow", stage >= 2, stage < 2)) {
+				g_weatherExposed = 0.0;
+				g_weatherNeed = 0.0;
+				g_snowInCoat = false;
+				g_nextWeatherShake = now + std::chrono::seconds(std::uniform_int_distribution<int>(240, 480)(Random()));
+			}
+		}
+
+		// Whom ShakeWaterOn means: the closest by that name within reach, the player included ("Fanwyearie [Thalmor
+		// Soldier]", SkyrimNet's way of showing a name, matches on the name alone).
+		RE::Actor* FindNamed(RE::Actor* a_dog, std::string_view a_name, float a_range)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto lists = RE::ProcessLists::GetSingleton();
+			if (!a_dog || !player || !lists || a_name.empty()) {
+				return nullptr;
+			}
+			auto lower = [](std::string_view a_text) {
+				std::string out(a_text);
+				std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				return out;
+			};
+			if (const auto bracket = a_name.find(" ["); bracket != std::string_view::npos && bracket > 0) {
+				a_name = a_name.substr(0, bracket);
+			}
+			const auto want = lower(a_name);
+			std::vector<RE::Actor*> candidates{ player };
+			for (const auto& handle : lists->highActorHandles) {
+				if (const auto actor = handle.get()) {
+					candidates.push_back(actor.get());
+				}
+			}
+			RE::Actor* best = nullptr;
+			int        bestRank = 0;  // 2: the name exactly, 1: one name within the other
+			float      bestDistance = a_range;
+			for (const auto actor : candidates) {
+				if (!actor || actor == a_dog || actor->IsDead() || !actor->Is3DLoaded()) {
+					continue;
+				}
+				const char* raw = actor->GetDisplayFullName();
+				if (!raw || !*raw) {
+					continue;
+				}
+				const auto name = lower(raw);
+				int        rank = name == want ? 2 : (name.find(want) != std::string::npos || want.find(name) != std::string::npos) ? 1 : 0;
+				if (actor->IsPlayerRef() && (want == "player" || want == "the player")) {
+					rank = 2;
+				}
+				const float distance = actor->GetPosition().GetDistance(a_dog->GetPosition());
+				if (rank == 0 || distance > a_range) {
+					continue;
+				}
+				if (rank > bestRank || (rank == bestRank && distance < bestDistance)) {
+					best = actor;
+					bestRank = rank;
+					bestDistance = distance;
+				}
+			}
+			return best;
+		}
+
+		// Game thread: ShakeWaterOn reached them: the shake, with them as the one the water's meant for.
+		bool ShakeBeside(RE::Actor* a_dog, RE::FormID a_mark)
+		{
+			g_shakeMark = a_mark;
+			const bool ok = Shake(a_dog, "beside someone", Wet());
+			g_shakeMark = 0;  // (taken by the shake if it started)
+			if (ok) {
+				Training::Did("shake_on");
+			}
+			return ok;
+		}
+
+		// Game thread: ShakeWaterOn: he walks over to them on the run package and, once beside them, shakes himself off.
+		// The event as he sets off only says he eyes them and goes over; the shake's own event says who got wet.
+		bool ShakeWaterOn(RE::Actor* a_dog, const std::string& a_name)
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto keyword = TravelTarget();
+			if (!a_dog || !player || g_napping || g_roam || !Wet() || *ShakeBlocked(a_dog) || !RunPackage() || !keyword) {
+				logs::info("ShakeWaterOn ('{}'): not now", a_name);
+				return false;
+			}
+			const auto target = FindNamed(a_dog, a_name, kShakeAtRange);
+			if (!target) {
+				logs::info("ShakeWaterOn: nobody called '{}' is close", a_name);
+				return false;
+			}
+			if (a_dog->GetPosition().GetDistance(target->GetPosition()) <= kShakeAtReached) {
+				logs::info("ShakeWaterOn: already beside {}", target->GetDisplayFullName());
+				return ShakeBeside(a_dog, target->GetFormID());
+			}
+			a_dog->extraList.SetLinkedRef(target, keyword);
+			PackageOverride(a_dog, true);
+			g_roam = Roam{ RoamKind::kShakeAt, a_dog->GetFormID(), target->GetFormID(), Clock::now() + kSniffReach, player->GetPosition() };
+			g_roam->closest = a_dog->GetPosition().GetDistance(target->GetPosition());
+			g_roam->closestAt = Clock::now();
+			g_roaming = true;
+			g_roamStill = false;
+			Tell(a_dog, target, std::format("{} eyes {} for a moment, then pads over to them.", a_dog->GetDisplayFullName(), target->GetDisplayFullName()));
+			logs::info("Action ShakeWaterOn ({}, {:.0f} units away, stage {})", target->GetDisplayFullName(), g_roam->closest, g_wetStage.load());
+			return true;
+		}
 	}
 
 	bool CuriousTilt(RE::Actor* a_dog, const char* a_why)
@@ -3927,6 +5707,58 @@ namespace Canine::Actions
 		}
 	}
 
+	void StopRoam(const char* a_why)
+	{
+		EndRoam(a_why);
+	}
+
+	bool GreetNow(RE::Actor* a_dog)
+	{
+		if (!RunToPlayer(a_dog, RoamKind::kGreet)) {
+			return false;
+		}
+		g_greetArmed = false;
+		g_lastGreet = Clock::now();
+		logs::info("Greet: back from a run-off, running over");
+		return true;
+	}
+
+	bool IsFollowing(RE::Actor* a_dog)
+	{
+		return a_dog && Following(a_dog);
+	}
+
+	void OfferFood(RE::Actor* a_dog)
+	{
+		if (!a_dog) {
+			return;
+		}
+		logs::info("Commands: feed: the food menu opens once the dialogue has closed");
+		std::thread([dog = a_dog->GetFormID(), session = Bridge::Session()] {
+			// The line is a goodbye: the dialogue menu closes by itself. TryOpenGiftMenu waits while it (or any
+			// other menu) is still open.
+			for (int i = 0; i < 40; ++i) {
+				std::this_thread::sleep_for(500ms);
+				if (session != Bridge::Session()) {
+					return;  // loaded another save meanwhile
+				}
+				auto done = std::make_shared<std::atomic_bool>(false);
+				auto ran = std::make_shared<std::atomic_bool>(false);
+				SKSE::GetTaskInterface()->AddTask([dog, done, ran] {
+					*done = TryOpenGiftMenu(dog);
+					*ran = true;
+				});
+				for (int wait = 0; wait < 100 && !*ran; ++wait) {
+					std::this_thread::sleep_for(50ms);
+				}
+				if (*done) {
+					return;
+				}
+			}
+			logs::info("Commands: feed: no food menu (a menu stayed open or the game stayed paused)");
+		}).detach();
+	}
+
 	void Wake(const char* a_why, bool a_speech)
 	{
 		// The line he speaks while choosing Nap in a conversation arrives just after the nap begins.
@@ -3943,6 +5775,7 @@ namespace Canine::Actions
 		SleepIdles(nullptr, false);  // the idle forms outlive a load: a nap's hold on them would stay
 		if (a_dog) {
 			PackageOverride(a_dog, false);
+			PackageOverride(a_dog, false, WalkPackage());
 			PackageOverride(a_dog, false, WaitPackage());  // a save made mid-nap keeps the wait override
 			if (const auto keyword = TravelTarget(); keyword && a_dog->extraList.GetLinkedRef(keyword)) {
 				// Only ours points at a bare XMarker; SeverActions' own travel uses real destinations.
@@ -3962,6 +5795,26 @@ namespace Canine::Actions
 	{
 		std::int32_t lying = 0;
 		return a_dog && a_dog->GetGraphVariableInt("isIdleLay", lying) && lying == 1;
+	}
+
+	float ChestHeight(RE::Actor* a_dog)
+	{
+		const auto root = a_dog ? a_dog->Get3D() : nullptr;
+		const auto chest = root ? root->GetObjectByName("Canine_Spine3") : nullptr;
+		const float scale = a_dog ? a_dog->GetScale() : 1.0f;
+		if (!chest || scale <= 0.01f) {
+			return -1.0f;
+		}
+		return (chest->world.translate.z - a_dog->GetPositionZ()) / scale;
+	}
+
+	bool BodyDown(RE::Actor* a_dog)
+	{
+		// His chest, measured from the clips at scale 1: standing 60, sitting 49, lying 14-23. The graph's isIdleLay alone
+		// isn't proof: 2026-11-20 a talk-bark idle held his graph, the lie-down set the flag without his body going down,
+		// and the nap paused his AI with him standing (frozen upright for ten minutes). No 3D to measure: trust the graph.
+		const float h = ChestHeight(a_dog);
+		return h < 0.0f || h < 38.0f;
 	}
 
 	bool Napping()
@@ -3991,7 +5844,14 @@ namespace Canine::Actions
 
 	bool Roaming()
 	{
-		return g_roaming;
+		return g_roaming || !g_approached;  // walking over to beg counts: nothing else may start meanwhile
+	}
+
+	bool Fetch(RE::FormID a_ball)
+	{
+		const auto dog = RE::TESForm::LookupByID<RE::Actor>(g_dogSeen.load());
+		const auto ball = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_ball);
+		return StartFetch(dog, ball);
 	}
 
 	std::uint32_t RoamActivity()
@@ -4017,8 +5877,30 @@ namespace Canine::Actions
 			return g_roam->eating ? CDAPI_ACTIVITY_EATING : CDAPI_ACTIVITY_SCAVENGING;
 		case RoamKind::kFish:
 			return CDAPI_ACTIVITY_FISHING;
+		case RoamKind::kShakeAt:
+		case RoamKind::kStink:
+		case RoamKind::kSingAt:
+		case RoamKind::kFetch:
+			return CDAPI_ACTIVITY_PLAYING;
 		}
 		return CDAPI_ACTIVITY_UNKNOWN;
+	}
+
+	bool FoodErrand()
+	{
+		if (!g_roaming || !g_roam) {
+			return false;
+		}
+		switch (g_roam->kind) {
+		case RoamKind::kScavenge:
+		case RoamKind::kSnatch:
+		case RoamKind::kHunt:
+		case RoamKind::kCarcass:
+		case RoamKind::kFish:
+			return true;
+		default:
+			return false;
+		}
 	}
 
 	bool RoamHoldsStill()
@@ -4137,7 +6019,10 @@ namespace Canine::Actions
 		g_roam.reset();
 		g_roaming = false;
 		g_roamStill = false;
+		g_approach.reset();
+		g_approached = true;
 		g_settled = 0;
+		g_asleep = false;
 		g_holding = 0;
 		g_aiPaused = 0;
 		g_layPending = false;
@@ -4147,8 +6032,26 @@ namespace Canine::Actions
 		g_posing = false;
 		g_lastWiggleTick = 0;
 		g_lastRollTick = 0;
+		g_lastShakeTick = 0;
+		g_wasSwimming = false;
+		g_shakeDue.reset();
+		g_shakeDueWhy = "";
+		g_wetStage = 1;
+		g_wetStageAt = Clock::now();
+		g_rainSoak = 0.0;
+		g_rainSoakNeed = 0.0;
+		g_weatherExposed = 0.0;
+		g_weatherNeed = 0.0;
+		g_nextWeatherShake = {};
+		g_splash.reset();
+		g_snowInCoat = false;
+		g_shakeMark = 0;
 		g_fishNear = false;
-		g_lastFish = 0;
+		g_fishReadyAt = 0;
+		g_fishSkip = 0;
+		g_fishSkipUntil = 0;
+		g_loggedFish = 0;
+		g_loggedFishReady = false;
 		g_fishBefore.clear();
 		g_standFirst.reset();
 		g_napping = false;

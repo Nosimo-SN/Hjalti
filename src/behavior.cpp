@@ -11,6 +11,8 @@
 #include "idles.h"
 #include "inputs.h"
 #include "training.h"
+#include "runoff.h"
+#include "errand.h"
 
 #include <nlohmann/json.hpp>
 
@@ -246,6 +248,17 @@ namespace Canine::Behavior
 			if (!s.perceptionEnabled || !dog || !player || dog->IsDead() || !dog->Is3DLoaded() || a_line.empty()) {
 				return;
 			}
+			// His dialogue command lines (SN_Dog.esp, CD_Command*Topic) reach SkyrimNet as spoken player lines too. The
+			// command sink in runoff.cpp already acted on them: weighing them again doubles the effect (2026-12-07:
+			// "Hungry, boy?" read as a feed, took food from the pack and kept the food menu shut).
+			for (const auto command : { "Follow me, boy."sv, "Stay here, boy."sv, "Go home, boy."sv, "Hungry, boy? Let's see what I have."sv,
+				     "Who's a good boy? Come here."sv }) {
+				if (a_line == command) {
+					logs::info("Heard '{}': his dialogue command, handled there", a_line);
+					g_unclaimed.reset();
+					return;
+				}
+			}
 			const auto dogName = Name(dog, "");
 			const bool together = dog->GetParentCell() == player->GetParentCell() || dog->GetWorldspace() == player->GetWorldspace();
 			const bool addressed = a_target == dog->GetFormID() ||
@@ -386,6 +399,10 @@ namespace Canine::Behavior
 			if (!dog || !player || !dog->Is3DLoaded() || dog->IsDead() || dog->IsInCombat() || player->IsInCombat() || !QuietMenus()) {
 				return;  // the moment passed while the model was thinking
 			}
+			if (Actions::Roaming()) {
+				logs::info("Behavior loop: {} skipped, another action started while it was deciding", a_answer);
+				return;
+			}
 			if (ForFood(a_answer) && Actions::Hurt(dog)) {
 				logs::info("Behavior loop: {} skipped, he's too hurt", a_answer);
 				return;
@@ -429,7 +446,8 @@ namespace Canine::Behavior
 			if (!s.loopEnabled || g_asking || !dog || !player || !calendar || !dog->Is3DLoaded() || dog->IsDead()) {
 				return;
 			}
-			if (dog->IsInCombat() || player->IsInCombat() || !QuietMenus() || Actions::Napping() || Actions::Roaming() || Inputs::State() == "eating") {
+			if (RunOff::Active() || Errand::Active() || dog->IsInCombat() || player->IsInCombat() || !QuietMenus() || Actions::Napping() || Actions::Roaming() || Actions::Singing() ||
+				Inputs::State() == "eating") {
 				return;
 			}
 			if (dog->GetParentCell() != player->GetParentCell() && dog->GetWorldspace() != player->GetWorldspace()) {
@@ -470,6 +488,9 @@ namespace Canine::Behavior
 			                              static_cast<int>(std::chrono::duration_cast<std::chrono::minutes>(Clock::now() - *g_lastBehaviorAt).count()) :
 			                              0;
 
+			logs::info("Behavior loop: asking (hunger {}, restless {}; food {}, prey {}, fish {}, carcass {}, song {})",
+				ctx["hunger"].get<int>(), ctx["restless"].get<int>(), ctx["foodNearby"].get<bool>(), ctx["preyNearby"].get<bool>(),
+				ctx["fishNearby"].get<bool>(), ctx["carcassNearby"].get<bool>(), ctx["songNearby"].get<bool>());
 			g_asking = true;
 			const bool sent = Bridge::AskDecision("canine/next_behavior", ctx.dump(), [session = Bridge::Session()](bool a_ok, std::string a_answer, double a_confidence) {
 				SKSE::GetTaskInterface()->AddTask([a_ok, answer = std::move(a_answer), a_confidence, session] {

@@ -3,6 +3,7 @@
 #include "settings.h"
 
 #include "bridge.h"
+#include "settingspage.h"
 
 namespace Canine
 {
@@ -13,24 +14,34 @@ namespace Canine
 
 		constexpr std::array<std::string_view, kTierCount> kTierKeys{ "noticeable", "strong", "urgent" };
 
-		// Default prompt text: facts about the dog's body, not instructions. {name} = the dog, {player} = the player.
+		// Default prompt text: facts about the dog's body, not instructions, each with what would settle it (2026-11-18:
+		// the remedy as a fact, so the model sees which of his actions fits). {name} = the dog, {player} = the player.
 		const std::array<std::array<std::string_view, kTierCount>, kDriveCount> kDefaultText{ {
-			{ "{name} is getting hungry; his nose follows any smell of food.",
-				"{name} is very hungry. His stomach growls, and his nose keeps turning toward any smell of meat or bread.",
-				"{name} is starving. Food is all he can think about; he whines and searches every corner for something to eat." },
-			{ "{name} wants some attention and keeps drifting close to {player}.",
-				"{name} badly wants affection. He presses against {player} and nudges for a scratch.",
-				"{name} is starved for affection; he whines softly and won't leave {player}'s side, desperate to be touched." },
-			{ "{name} is restless; he paces and sniffs around.",
-				"{name} is bursting with energy. He can't keep still, circling and bouncing, eager to run.",
-				"{name} is wild with pent-up energy; he dashes about barking, desperate to run and play." },
-			{ "{name} is getting sleepy; he yawns, and his steps are slower.",
-				"{name} is very tired. His eyelids droop, and he keeps looking for a soft spot to lie down.",
+			{ "{name} is getting hungry; his nose follows any smell of food, and a bite to eat would settle him.",
+				"{name} is very hungry. His stomach growls and his nose keeps turning toward any smell of meat or bread; only a proper meal will quiet it.",
+				"{name} is starving. Food is all he can think about; he whines and searches every corner, and anything to eat, given, found or caught, would do." },
+			{ "{name} wants some attention and keeps drifting close to {player}; a scratch or a kind word would content him.",
+				"{name} badly wants affection. He presses against {player} and nudges for a scratch; being petted is what he's after.",
+				"{name} is starved for affection; he whines softly and won't leave {player}'s side, and nothing but being touched and fussed over will settle him." },
+			{ "{name} is restless; he paces and sniffs around, wanting something to do.",
+				"{name} is bursting with energy. He can't keep still, circling and bouncing; a good run, a game or a chase would burn it off.",
+				"{name} is wild with pent-up energy; he dashes about barking, and only running it off, in play or on a hunt, will calm him." },
+			{ "{name} is getting sleepy; he yawns, and his steps are slower. A rest would do him good.",
+				"{name} is very tired. His eyelids droop and he keeps looking for a soft spot to lie down; a nap would set him right.",
 				"{name} is exhausted. He can barely keep his eyes open and wants nothing but to curl up and sleep." },
-			{ "{name} feels {player} is too far away and keeps checking which way {player} went.",
+			{ "{name} feels {player} is too far away and keeps checking which way {player} went; being back at {player}'s side would settle him.",
 				"{name} misses {player} badly; he whines and paces, sniffing the air for {player}'s scent.",
-				"{name} is frantic without {player}. He howls and searches everywhere, unable to settle." },
+				"{name} is frantic without {player}. He howls and searches everywhere, and nothing will settle him until he finds {player}." },
 		} };
+
+		// The settings book's own value when it has one, else the SkyrimNet dashboard's.
+		std::string Value(const std::string& a_path, const std::string& a_default)
+		{
+			if (auto own = SettingsPage::Override(a_path)) {
+				return std::move(*own);
+			}
+			return Bridge::ConfigValue(a_path, a_default);
+		}
 
 		bool ParseBool(std::string a_value, bool a_default)
 		{
@@ -46,7 +57,7 @@ namespace Canine
 
 		bool Bool(const std::string& a_path, bool a_default)
 		{
-			return ParseBool(Bridge::ConfigValue(a_path, a_default ? "true" : "false"), a_default);
+			return ParseBool(Value(a_path, a_default ? "true" : "false"), a_default);
 		}
 
 		// Anything unparsable keeps the default.
@@ -54,7 +65,7 @@ namespace Canine
 		{
 			double parsed = a_default;
 			try {
-				parsed = std::stod(Bridge::ConfigValue(a_path, std::to_string(a_default)));
+				parsed = std::stod(Value(a_path, std::to_string(a_default)));
 			} catch (...) {
 				parsed = a_default;
 			}
@@ -63,8 +74,41 @@ namespace Canine
 
 		std::string Text(const std::string& a_path, std::string_view a_default)
 		{
-			auto value = Bridge::ConfigValue(a_path, std::string(a_default));
+			auto value = Value(a_path, std::string(a_default));
 			return value.empty() ? std::string(a_default) : value;
+		}
+
+		// The Liveliness preset (2026-11-21: a tester found him "too much"; with every setting at its default he soon
+		// becomes the centre of attention). One choice sets the settings that decide how often he draws the room's
+		// attention; Custom leaves them as set one by one. Full Husky is the defaults he had before the preset.
+		struct Liveliness
+		{
+			double loopMin, loopMax, loopQuiet, loopConfidence;
+			bool   narrate;
+			int    quietBarks;
+			double npcPetCooldown, huntCooldown, singCooldown, smellQuiet;
+		};
+		constexpr Liveliness kCalm{ 300.0, 600.0, 90.0, 0.7, false, 2, 1800.0, 30.0, 90.0, 1200.0 };
+		constexpr Liveliness kNormal{ 120.0, 240.0, 45.0, 0.6, true, 1, 600.0, 15.0, 45.0, 600.0 };
+		constexpr Liveliness kFullHusky{ 45.0, 90.0, 20.0, 0.5, true, 1, 180.0, 10.0, 30.0, 300.0 };
+
+		void ApplyLiveliness(Settings& a_s, std::string a_choice)
+		{
+			std::ranges::transform(a_choice, a_choice.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			const Liveliness* p = a_choice == "calm" ? &kCalm : a_choice == "normal" ? &kNormal : a_choice == "full husky" ? &kFullHusky : nullptr;
+			if (!p) {
+				return;  // Custom (or anything else): the individual settings stand
+			}
+			a_s.loopMinSeconds = p->loopMin;
+			a_s.loopMaxSeconds = p->loopMax;
+			a_s.loopQuietSeconds = p->loopQuiet;
+			a_s.loopConfidence = p->loopConfidence;
+			a_s.narrate = p->narrate;
+			a_s.quietBarks = p->quietBarks;
+			a_s.npcPetCooldown = p->npcPetCooldown;
+			a_s.huntCooldown = p->huntCooldown;
+			a_s.singCooldown = p->singCooldown;
+			a_s.smellQuiet = p->smellQuiet;
 		}
 	}
 
@@ -77,7 +121,7 @@ namespace Canine
 			}
 		}
 
-		if (Bridge::HasConfig()) {
+		{  // without SkyrimNet every lookup gives its default, or the settings book's value
 			s.enabled = Bool("general.enabled", s.enabled);
 			s.actor = Text("general.actor", s.actor);
 
@@ -161,8 +205,17 @@ namespace Canine
 			s.npcPet = Bool("events.npc_pet", s.npcPet);
 			s.npcPetCooldown = Number("events.npc_pet_cooldown", s.npcPetCooldown, 0.0, 3600.0);
 			s.hunting = Bool("events.hunting", s.hunting);
+			s.runoffNarrate = Bool("runoff.narrate", s.runoffNarrate);
+			s.runoffSpeedBoost = Number("runoff.speed_boost", s.runoffSpeedBoost, 0.0, 200.0);
+			s.runoffDays = Number("runoff.days", s.runoffDays, 0.0, 30.0);
+			s.runoffEnabled = Bool("runoff.enabled", s.runoffEnabled);
+			s.runoffCooldown = Number("runoff.cooldown_days", s.runoffCooldown, 0.0, 60.0);
+			s.runoffChance = Number("runoff.chance", s.runoffChance, 0.0, 100.0);
+			s.runoffGrowth = Number("runoff.growth", s.runoffGrowth, 0.0, 100.0);
 			s.huntCooldown = Number("events.hunt_cooldown", s.huntCooldown, 0.0, 600.0);
 			s.killBiteMultiple = Number("events.kill_bite_multiple", s.killBiteMultiple, 0.0, 20.0);
+			s.shakeNarrate = Bool("events.shake_narration", s.shakeNarrate);
+			s.scentNarrate = Bool("events.scent_narration", s.scentNarrate);
 			s.carcassMeal = Number("feeding.carcass_meal", s.carcassMeal, 0.0, 100.0);
 			s.carcassMeat = static_cast<int>(Number("feeding.carcass_meat", s.carcassMeat, 0.0, 2.0));
 			s.smellRange = Number("events.smell_range", s.smellRange, 1000.0, 8000.0);
@@ -171,6 +224,7 @@ namespace Canine
 			s.trainingHalfLife = Number("training.half_life", s.trainingHalfLife, 0.0, 1000.0);
 			s.leakRepair = Bool("events.leak_repair", s.leakRepair);
 			s.notify = Bool("events.notify", s.notify);
+			s.foodPopup = Bool("events.food_popup", s.foodPopup);
 
 			s.loopEnabled = Bool("loop.enabled", s.loopEnabled);
 			s.loopMinSeconds = Number("loop.min_seconds", s.loopMinSeconds, 15.0, 1800.0);
@@ -190,6 +244,8 @@ namespace Canine
 			s.dreamsEnabled = Bool("dreams.enabled", s.dreamsEnabled);
 			s.dreamNapMinutes = Number("dreams.nap_minutes", s.dreamNapMinutes, 0.0, 60.0);
 
+			ApplyLiveliness(s, Text("general.liveliness", "Normal"));
+
 			for (std::size_t t = 0; t < kTierCount; ++t) {
 				s.tierThresholds[t] = Number("tiers." + std::string(kTierKeys[t]), s.tierThresholds[t], 1.0, 100.0);
 			}
@@ -207,7 +263,7 @@ namespace Canine
 			s.logChanges = Bool("debug.log_changes", s.logChanges);
 			s.logBarks = Bool("debug.log_barks", s.logBarks);
 			s.logCombat = Bool("debug.log_combat", s.logCombat);
-			s.debugSet = Bridge::ConfigValue("debug.set", "");
+			s.debugSet = Value("debug.set", "");
 		}
 
 		std::scoped_lock lock(g_lock);

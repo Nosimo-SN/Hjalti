@@ -22,6 +22,9 @@ namespace Canine::Actions
 		std::function<bool(RE::Actor*, const std::string&)> executeWithParams;
 	};
 
+	// Game thread: the player just threw the sphere (a_ball, the reference in the world). He runs after it, takes it in
+	// his jaws, brings it back and drops it at the player's feet. False when he can't go now.
+	bool              Fetch(RE::FormID a_ball);
 	void              BuildFoodList();  // kDataLoaded: every food item, for the gift menu filter
 	std::vector<Spec> All();
 	bool              IsDog(RE::Actor* a_actor);  // thread-safe
@@ -42,7 +45,9 @@ namespace Canine::Actions
 	void              PettedByNpc(RE::FormID a_actor);
 	// Game thread: he catches a new scent. A threat gets a growl (the dog's warning animation, with its own sound),
 	// prey an eager whine; either way a short narration says which way he's facing.
-	void ScentAlert(RE::Actor* a_dog, bool a_threat, std::string_view a_where);
+	// a_close: nose to the ground (the ground sniff), else up in the air (the air sniff); then a growl (a threat) or a
+	// whine (an animal). a_line, what he smells, goes to SkyrimNet as an event, or a narration with a_narrate.
+	void ScentAlert(RE::Actor* a_dog, bool a_threat, bool a_close, std::string a_line, bool a_narrate);
 
 	// Game thread: the behavior loop's version of an action, with no menu ("beg", "nap", "seek_affection", "play",
 	// "sniff"). Play and Sniff post their own event (Sniff names who he went to).
@@ -64,6 +69,38 @@ namespace Canine::Actions
 	// feet and gets up (6.6 s). As a dialogue action, a random restless idle now and then, or Set Drives 'rollover'. From a
 	// sit he stands first. False when he can't now (lying, napping, down, fighting, swimming, not loaded, or just did).
 	bool Rollover(RE::Actor* a_dog, const char* a_why);
+	// Rolling in something foul (code 53, 10.3 s): sniffs, rubs his cheek in it on his feet, flops onto his left side,
+	// rolls and wriggles on his back, gets up. Sets his stink (Stink::Rolled, a_what = what he rolled in, "" unnamed). As
+	// the RollInSomething action or Set Drives 'stinkroll'. From a sit he stands first. False when he can't now.
+	bool StinkRoll(RE::Actor* a_dog, const char* a_why, std::string a_what = {});
+	// Set Drives 'sing', 'sing 1', 'sing 2': the sing clip and its song without a bard (testing). Game thread.
+	bool SingTest(RE::Actor* a_dog, int a_song);
+	// He's in the middle of a song (codes 54/55, 27-30 s): nothing else of his starts. Any thread.
+	bool Singing();
+	// The full-body shake (code 51 dry / 52 wet, 2.75 s): after a swim (20-30 s later, once he's out, on his feet and
+	// not fighting), now and then in rain or snow, as a dialogue action, or Set Drives 'shake' / 'shake wet'. From a sit he
+	// stands first. False when he can't now (lying, napping, down, fighting, swimming, in the air, not loaded, or just did).
+	// a_snow: a dry shake that flings snow (the weather trigger in snow). Whoever is within about 9 ft when the spray
+	// flies (wet or snow) is named in the shake's event.
+	bool Shake(RE::Actor* a_dog, const char* a_why, bool a_wet, bool a_snow = false);
+	// His coat in four stages: 1 dry, 2 slightly damp, 3 uncomfortably wet, 4 completely soaked. A swim soaks him, rain
+	// wets him a stage at a time, he dries a stage at a time out of both, and each wet shake takes a stage off. At 4 the
+	// DLL shakes him on its own; below that shaking is his choice (ShakeOff, ShakeWaterOn). Thread-safe reads.
+	bool Wet();       // stage 2 or more
+	int  WetStage();
+	void SetWetStage(int a_stage);  // game thread: Set Drives 'wet 1'..'wet 4' (4 also schedules the auto shake, in 5 s)
+	// Game thread: the ShakeWaterOn action: he walks over to the one by that name (on the run package) and shakes himself
+	// off beside them. Only when wet. The event as he sets off says only that he eyes them and goes over.
+	bool ShakeAt(RE::Actor* a_dog, const std::string& a_name);
+	bool SniffAt(RE::Actor* a_dog, const std::string& a_name);  // game thread: SniffTarget on that person or thing (debug.set)
+	// Game thread: the shake clip's ShakeStart marker (SoundCues hears it): the spray flies now.
+	void ShakeMarker(RE::FormID a_dog);
+	// His coat right now for his prompt: its wet stage (dry, slightly damp, uncomfortably wet, completely soaked), and
+	// any snow caught in it. Thread-safe.
+	std::string WetFact(std::string_view a_name);
+	// "<name> is asleep ..." while he has settled into a nap (his prompt; anyone talking to him then knows), else "".
+	// Thread-safe.
+	std::string SleepFact(std::string_view a_name);
 	// Game thread: the curious head tilt (4.3 s; to his left, then his right, then back; silent), standing or sitting, the
 	// talk-bark idle with its clip swapped by OAR for code 45. When something he's watching or someone talking has his
 	// close attention. False when he can't now (lying, napping, down, fighting, or did it in the last 20 s).
@@ -99,7 +136,14 @@ namespace Canine::Actions
 	// gets up. False when he can't now (napping, already lying, down, not loaded).
 	bool Pose(RE::Actor* a_dog, Sleep::Style a_style);
 	int  FrostfallExposure();       // game thread: the player's Frostfall exposure level, -1 when Frostfall isn't running
+	void StopRoam(const char* a_why);  // game thread: ends a running roam (Play, Sniff, Hunt, ...), if any
+	bool GreetNow(RE::Actor* a_dog);   // game thread: the greet (run over, fuss, barks) now, whatever separation says
+	bool IsFollowing(RE::Actor* a_dog);  // game thread: a follower in any of the usual ways (teammate, faction, SeverActions)
+	// Game thread: the player offered to feed him (the "Hungry, boy?" dialogue line). Opens the food gift menu on him,
+	// the one AskForFood opens, as soon as the dialogue menu has closed.
+	void OfferFood(RE::Actor* a_dog);
 	bool Roaming();                 // a roam (Play, Sniff, Hunt, Carcass, ...) is running him (thread-safe)
+	bool FoodErrand();              // game thread: he's off getting his own food (scavenge, snatch, hunt, carcass, fish)
 	std::uint32_t RoamActivity();   // game thread: the running roam as a CDAPI_ACTIVITY_* value, 0 with none
 	bool RoamHoldsStill();          // ...and has him still on purpose right now: at a carcass, sniffing or eating (thread-safe)
 	// Game thread: posts this event line (as narration when that's on) once the nap he just began has settled, i.e.
@@ -117,6 +161,10 @@ namespace Canine::Actions
 	void WhineSound(RE::Actor* a_dog);  // the husky whine as a sound only
 	void HowlSound(RE::Actor* a_dog);   // the wolf howl he sings with
 	bool IsLying(RE::Actor* a_dog);  // game thread
+	// Game thread: his chest bone's height above his feet, scale removed (standing ~60, sitting ~49, lying 14-23; -1 with
+	// no 3D), and whether that says his body is really down (the isIdleLay flag alone can be set while he stands).
+	float ChestHeight(RE::Actor* a_dog);
+	bool  BodyDown(RE::Actor* a_dog);
 	// Debug: logs every animation graph variable of the actor that isn't zero, to find his lying-down state.
 	void DumpGraph(RE::Actor* a_actor, std::string_view a_label);
 	void ResetSession();

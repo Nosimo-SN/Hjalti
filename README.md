@@ -21,6 +21,10 @@ repository: needs that rise and fall with time, and the dog things he does about
   apart.
 - **Growth:** he levels with you, and runes work into his coat as he witnesses dragon souls taken, each step bringing a
   gift: Frost Bite, Perseverance, Frost Step and Frost Howl.
+- **Run-offs:** now and then he slips away for a few days, then comes looking for you and waits to be taken back.
+- **The sphere:** throw it with a lesser power and he fetches it; lose it and he'll go and find it.
+- **Wet, smelly and musical:** rain and swimming soak him until he shakes it off, he rolls in dead things, and he sings
+  along with bards.
 - **With Frostfall:** he presses close and warms you when you're cold.
 
 ## Requirements
@@ -32,12 +36,14 @@ repository: needs that rise and fall with time, and the dog things he does about
 - [PapyrusUtil SE](https://www.nexusmods.com/skyrimspecialedition/mods/13048)
 - [Open Animation Replacer](https://www.nexusmods.com/skyrimspecialedition/mods/92109) (his own animations)
 
-Optional: Frostfall.
+Optional: Frostfall, and [Magelight UI](https://github.com/Severause/MagelightUI) 1.11 or later (his in-game settings book and notification cards).
 
 ## Installing
 
 Install the release zip as one mod with Mod Organizer 2 or Vortex. Hjalti waits outside the Sleeping Giant Inn in
 Riverwood; ask him to come along through SkyrimNet. A new game is the cleanest start, but an existing save works.
+
+Updating: replace the old mod folder rather than merging into it. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 Settings are on the SkyrimNet dashboard: **Settings > Plugins > Canine Drives**. Changes apply within a few seconds.
 The release's `README.txt` walks through the ones worth knowing (food theft, carcass meat, progression, debug).
@@ -50,10 +56,21 @@ and your SkyrimNet version.
 
 ## For other mods: the C API
 
-`CanineDrives.dll` exports a small, versioned, read-only C API (see [`include/CanineDrivesAPI.h`](include/CanineDrivesAPI.h)):
+`CanineDrives.dll` exports a small, versioned C API (see [`include/CanineDrivesAPI.h`](include/CanineDrivesAPI.h)):
 `CDAPI_GetVersion()` and `CDAPI_GetSnapshot(actorRefID, output, outputSize)` return his hunger and tiredness, their
 tiers and warning flags, and what he's doing right now (napping, eating, hunting, playing, fighting and so on). Plain
 fixed-width fields, safe from any thread; resolve the exports with `GetProcAddress`.
+
+API version 2 adds his wandering. `CDAPI_GetTravel(actorRefID, output, outputSize)` says whether he is with the
+player, unrecruited, travelling, staying somewhere, returning or waiting to be taken back; the named location he is in
+now and, separately, where he means to go; and a trip ID with the game times he left and arrived, so a mod that leaves
+clues about him can tell a new sighting from an old one. `CDAPI_RequestReturn(actorRefID)` sends him to find the
+player, and `CDAPI_RequestTravel(actorRefID, targetRefID, placeName)` sends him to a persistent reference, where he
+stays until asked to move again or recruited. Both requests are queued for the game thread.
+
+API version 3 adds errands and the sphere: `CDAPI_StartLead`, `CDAPI_StartFetchSphere`, `CDAPI_CancelErrand`,
+`CDAPI_GetErrand`, `CDAPI_GetSphere` and `CDAPI_PlaceSphere`, with the mod events `CanineDrives_ErrandArrived`,
+`CanineDrives_ErrandEnded` and `CanineDrives_SphereMoved`. The header documents them all.
 
 ## Building from source
 
@@ -73,8 +90,13 @@ zip, not in this repository.
 
 ## Credits and licence
 
-Canine Drives is licensed under the [GNU General Public License v3.0 or later](LICENSE); bundled libraries are listed
-in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+**What the GPL covers.** The [GNU General Public License v3.0 or later](LICENSE) covers the Canine Drives source code and
+DLL, the SkyrimNet layer (prompts, YAML, settings), the OAR configs and the build tools in this repository.
+
+**What it doesn't.** Hjalti's art and sound assets are not under the GPL: his meshes, textures, animations and sounds are
+based on other people's work (Bethesda's game assets, other modders' assets used with permission) or carry their own
+terms. Each group, with its author and terms, is listed under *Assets* in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md),
+together with the code libraries the DLL links. Those files stay under their authors' terms.
 
 - **Sounds:** his barks, whines, growls, sniffs, sneezes, eating and the Frost Step, Frost Howl and Perseverance sounds
   were generated with [ElevenLabs](https://elevenlabs.io) and are shared for non-commercial use only.

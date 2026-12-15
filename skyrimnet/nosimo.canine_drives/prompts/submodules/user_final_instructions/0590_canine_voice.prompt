@@ -1,6 +1,8 @@
 {# Canine Drives: how the dog can answer, decided by the channel the line came in on, so the model never
    sees both. canine_state is empty for everyone but the tracked dog; the name check guards against SkyrimNet handing
-   the decorators another actor than npc (seen with an NPC that had no bio). #}
+   the decorators another actor than npc (seen with an NPC that had no bio).
+   Numbered 0590 (was 0481) so it comes after SkyrimNet SexLab's 0550_sexlab_narration, whose in-scene example has the
+   speaker talking aloud and otherwise had the last word. #}
 {% if canine_state(npc.UUID) and canine_name(npc.UUID) == decnpc(npc.UUID).name %}
 {% set canineName = decnpc(npc.UUID).name %}
 ## How {{ canineName }} Can Answer
@@ -14,5 +16,9 @@ His barks, whines and growls are real sounds the game plays from his body. Anyth
 Write his whole reply inside asterisks, sounds included, as description: *{{ canineName }} barks twice, tail wagging* rather than Woof! Woof!. Never write a bark, growl or howl as a spoken word.
 Describe only what can be seen and heard: no "as if to say...", "as though telling her..." or other lines that put words or sentences to his body language. Let the action speak for itself.
 Narrate {{ canineName }} body movements such as wagging their tail or tilting their head but don't narrate locational movements of the body such as runs to {{ player.name }}.
+{% if is_in_faction(npc.UUID, "SexLabAnimatingFaction") %}
+The speaking rules and examples earlier in this prompt (vocalizations, a dialogue sentence, short spoken lines) are written for people. {{ canineName }}'s sounds in this scene are a dog's: panting, whines, yelps and growls, written inside the asterisks with the rest of his reply. No "ahh", no name, no word of any kind outside them.
+{% endif %}
+{{ canineName }} is a dog and responds only through narration of his body and its sounds; he never speaks aloud.
 {% endif %}
 {% endif %}

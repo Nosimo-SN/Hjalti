@@ -23,7 +23,6 @@ namespace Canine::Runes
 		constexpr int                       kStages = 4;
 		constexpr float                     kWitnessRange = 2000.0f;
 		constexpr std::uint32_t             kVersion = 1;
-		const RE::BSFixedString             kBody{ "HuskyBodyBare" };
 
 		struct State
 		{
@@ -157,21 +156,32 @@ namespace Canine::Runes
 			return level;
 		}
 
-		// Game thread: the body's glow on his loaded model (only the rune skins carry a glow shader).
+		// Game thread: the runes' glow on his loaded model. Every glow-mapped shape gets it (only the rune skins carry
+		// a glow shader), so it works whatever coat mesh is installed: the husky body, or the Canidae body + head and
+		// fur shells.
 		void ApplyGlow(RE::Actor* a_dog, float a_emissive)
 		{
 			const auto root = a_dog ? a_dog->Get3D(false) : nullptr;
-			const auto object = root ? root->GetObjectByName(kBody) : nullptr;
-			const auto geometry = object ? object->AsGeometry() : nullptr;
-			if (!geometry) {
+			if (!root) {
 				return;
 			}
-			const auto shader = netimmerse_cast<RE::BSLightingShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get());
-			const auto material = shader ? shader->GetBaseMaterial() : nullptr;
-			if (!material || material->GetFeature() != RE::BSShaderMaterial::Feature::kGlowMap) {
-				return;
-			}
-			shader->emissiveMult = a_emissive;
+			RE::BSVisit::TraverseScenegraphGeometries(root, [a_emissive](RE::BSGeometry* a_geometry) {
+				const auto shader = netimmerse_cast<RE::BSLightingShaderProperty*>(a_geometry->GetGeometryRuntimeData().shaderProperty.get());
+				const auto material = shader ? shader->GetBaseMaterial() : nullptr;
+				// The glow-map shader (classic rune skins), or a Community Shaders TruePBR shape: its emissive is the slot-2
+				// texture times the same emissive colour and multiplier. TruePBR finds PBR meshes by SLSF2 Unused01
+				// (CommonLib's kMenuScreen) but clears that flag on load and marks the shape kVertexLighting instead, with a
+				// kDefault material (2026-11-24: testing kMenuScreen missed every PBR rune, so they stayed fully lit). A PBR
+				// shape with no emissive (black colour, as on his eyes or plain skin) isn't changed by the multiplier.
+				using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+				const bool glow = material && material->GetFeature() == RE::BSShaderMaterial::Feature::kGlowMap;
+				const bool pbr = shader && material && material->GetFeature() == RE::BSShaderMaterial::Feature::kDefault &&
+				                 shader->flags.any(Flag::kVertexLighting, Flag::kMenuScreen);
+				if (glow || pbr) {
+					shader->emissiveMult = a_emissive;
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
 		}
 
 		void SetFact(int a_stage, float a_glow, const std::string& a_dogName)

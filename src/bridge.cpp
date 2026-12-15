@@ -7,6 +7,8 @@
 #include "actions.h"
 #include "drives.h"
 #include "training.h"
+#include "runoff.h"
+#include "errand.h"
 
 #include <nlohmann/json.hpp>
 
@@ -32,6 +34,11 @@ namespace Bridge
 	bool HasConfig()
 	{
 		return PublicGetPluginConfigValue != nullptr;
+	}
+
+	std::string ConfigJson()
+	{
+		return PublicGetPluginConfig ? PublicGetPluginConfig(kConfigName) : "{}"s;
 	}
 
 	std::string ConfigValue(const std::string& a_path, const std::string& a_default)
@@ -287,6 +294,11 @@ namespace Bridge
 		return PublicIsActorBusy && PublicIsActorBusy(a_actor);
 	}
 
+	std::string ListPlaces()
+	{
+		return PublicListPlaces ? PublicListPlaces("") : ""s;  // API v13; empty on older SkyrimNet
+	}
+
 	int RegisterActions()
 	{
 		if (!PublicRegisterCPPAction || !PublicRegisterCPPSubCategory) {
@@ -300,27 +312,31 @@ namespace Bridge
 		// furniture actions offer people.
 		constexpr int  kPriority = 100;
 		if (!PublicRegisterCPPSubCategory(kCategory,
-				"A dog's own body and needs: body-language poses that show his mood (flopped on his side, chin on his paws, "
-				"curled up tight, a play bow to invite play, a happy full-body wiggle), napping on the ground, asking for food, seeking a scratch, running off some energy, "
-				"sniffing someone over, howling along with a bard, snapping up or stealing food. "
-				"A dog lies down where he is; he does not use beds, chairs or other furniture.",
-				[](RE::Actor* a_actor) { return Canine::Actions::IsDog(a_actor); }, kTriggers, kPriority, "{}", kCategory, "", "")) {
+				"A dog's own body and needs: eating (asking, scavenging, fishing, eating from a carcass), napping, seeking a "
+				"scratch, running off energy in play, sniffing someone over, howling along with a bard, shaking water or snow "
+				"from his coat, rolling for fun or in something dead, his barks, whines and growls, and body-language poses that "
+				"show his mood. Going after an animal or a scent, on his own or because he is told to, is his own doing and "
+				"belongs here or in Hunt, not in Travel, even when he trots or creeps off to do it. A dog lies down where he is; "
+				"he does not use beds, chairs or other furniture.",
+				// While he's away on a run-off his actions stay hidden: a nap or a roam would stop him in his tracks.
+				[](RE::Actor* a_actor) { return Canine::Actions::IsDog(a_actor) && !Canine::RunOff::Active() && !Canine::Errand::Active(); }, kTriggers, kPriority, "{}", kCategory, "", "")) {
 			logs::warn("Action category {} was not registered", kCategory);
 		}
 		int count = 0;
 		for (auto& spec : Canine::Actions::All()) {
 			// A top-level action isn't behind the category's dog check, so it carries its own.
-			auto eligible = spec.topLevel ? std::function<bool(RE::Actor*)>([inner = spec.eligible](RE::Actor* a_actor) {
-				return Canine::Actions::IsDog(a_actor) && inner(a_actor);
-			})
-			                              : spec.eligible;
+			auto eligible = std::function<bool(RE::Actor*)>([inner = spec.eligible, top = spec.topLevel](RE::Actor* a_actor) {
+				return !Canine::RunOff::Active() && !Canine::Errand::Active() && (!top || Canine::Actions::IsDog(a_actor)) && inner(a_actor);
+			});
 			std::function<bool(RE::Actor*, std::string)> run;
 			if (spec.executeWithParams) {
 				run = [execute = spec.executeWithParams](RE::Actor* a_actor, std::string a_params) {
-					return Canine::Actions::IsDog(a_actor) && execute(a_actor, a_params);
+					return Canine::Actions::IsDog(a_actor) && !Canine::RunOff::Active() && !Canine::Errand::Active() && execute(a_actor, a_params);
 				};
 			} else {
-				run = [execute = spec.execute](RE::Actor* a_actor, std::string) { return Canine::Actions::IsDog(a_actor) && execute(a_actor); };
+				run = [execute = spec.execute](RE::Actor* a_actor, std::string) {
+					return Canine::Actions::IsDog(a_actor) && !Canine::RunOff::Active() && !Canine::Errand::Active() && execute(a_actor);
+				};
 			}
 			const bool ok = PublicRegisterCPPAction(spec.name, spec.description, eligible, run, kTriggers,
 				spec.topLevel ? "CPP" : "CPP_NESTED_ACTION", kPriority, spec.schema, spec.topLevel ? "" : kCategory, "", "");

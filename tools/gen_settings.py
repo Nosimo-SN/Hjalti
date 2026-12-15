@@ -252,6 +252,9 @@ field("Mind-Link Repair", "events.leak_repair", "bool",
 field("Notifications", "events.notify", "bool",
       "Show a note in the top-left corner when he settles down for a nap, wakes from one, or keeps a dream.",
       "true", "Events")
+field("Food Request Popup", "events.food_popup", "bool",
+      "When he asks for food and your pack opens for him, a popup says so: that he's hungry and you can give him something, or close the window to say no.",
+      "true", "Events")
 
 section("Combat")
 field("Spare the Beaten", "combat.spare_beaten", "bool",

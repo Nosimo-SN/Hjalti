@@ -20,7 +20,7 @@ Status: design only, nothing built. 2026-11-01.
 ## What stays as it is
 
 The working speech setup isn't touched: the bio speech style ("an ordinary dog, not a human mind in a
-dog's body…") plus the channel facts in `0481_canine_voice.prompt` (aloud = dog sounds, telepathy =
+dog's body…") plus the channel facts in `0590_canine_voice.prompt` (aloud = dog sounds, telepathy =
 simple thoughts in words). Drives add reasons for dog behavior; they don't replace the speech fix.
 SkyrimNet's Universal Translator rule isn't needed: it was retired after a long stretch of play with it
 off and no word leaks (2026-11-11).
@@ -104,7 +104,7 @@ tick. Each returns `""` for any actor that isn't tracked.
 | `canine_needs` | the prompt text for the top two drives, already worded (see below), or `""` |
 | `canine_state` | `"awake"`, `"napping"`, `"eating"`, `"playing"` |
 
-### 2. Prompt (`user_final_instructions/0480_canine_needs.prompt`)
+### 2. Prompt (`user_final_instructions/0585_canine_needs.prompt`)
 
 It sits near the end of the payload.
 It's guarded so it renders only when the decorator exists and returns text. Facts, not instructions
@@ -250,7 +250,7 @@ CanineDrives/
   src/            DLL (bridge.cpp holds PublicAPI.h; drives, sinks, tick, actions, loop)
   layer/nosimo.canine_drives/
     manifest.json
-    prompts/submodules/user_final_instructions/0480_canine_needs.prompt
+    prompts/submodules/user_final_instructions/0585_canine_needs.prompt
     prompts/decisions/canine/perception.prompt
     prompts/decisions/canine/next_behavior.prompt
     settings/CanineDrives.yaml
@@ -263,7 +263,7 @@ than being written into `overlay/` or `library/` directly. The layer ships insid
 
 ## Milestones
 
-1. **Drives core:** tick, co-save, decorators, the 0480 prompt, debug log. *Test: drives move
+1. **Drives core:** tick, co-save, decorators, the 0585 needs prompt, debug log. *Test: drives move
    over game time; the prompt shows hunger after a few hours.*
 2. **Inputs:** petting, travel, combat, distance, sleep; Feeding via container change if Dragon's
    Keep allows an inventory. *Test: petting drops Affection, a long walk drops Restlessness.*

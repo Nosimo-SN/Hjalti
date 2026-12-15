@@ -145,6 +145,81 @@ namespace Canine::Combat
 			return a_actor->IsChild() || (race && race->data.flags.any(RE::RACE_DATA::Flag::kChild));
 		}
 
+		// Sanctioned fights: vanilla brawls, SeverActions brawls and duels, and To The Yield duels all put both
+		// fighters in the vanilla brawl faction (DGIntimidateFaction). A fight between two of them isn't his to join
+		// (2026-11-28: Genevieve and Yoana's duel; the engine sent him in as Genevieve's ally and his bite called it off).
+		bool Brawling(RE::Actor* a_actor)
+		{
+			static RE::TESFaction* faction = nullptr;
+			if (!faction) {
+				faction = RE::TESForm::LookupByID<RE::TESFaction>(0x04CFA6);
+			}
+			return a_actor && faction && a_actor->IsInFaction(faction);
+		}
+
+		// A brawler who is in it with someone else, not going for him: hands off.
+		bool SomeoneElsesBrawl(RE::Actor* a_target, RE::Actor* a_dog)
+		{
+			if (!a_target || Brawling(a_dog) || !Brawling(a_target)) {
+				return false;
+			}
+			const auto aim = a_target->GetActorRuntimeData().currentCombatTarget.get();
+			return !aim || aim.get() != a_dog;
+		}
+
+		// While a brawl or duel is on near him, his Assistance is 0 so the engine doesn't send him to help a fighter
+		// who is a friend or ally; put back to his record's level after. Also put back on the first tick of a session,
+		// in case a save was made while it was lowered.
+		constexpr float kBrawlNear = 4000.0f;
+		bool            g_assistLowered = false;
+		bool            g_assistChecked = false;
+
+		bool BrawlNear(RE::Actor* a_dog)
+		{
+			const auto lists = RE::ProcessLists::GetSingleton();
+			if (!lists || Brawling(a_dog)) {
+				return false;
+			}
+			const auto from = a_dog->GetPosition();
+			if (const auto player = RE::PlayerCharacter::GetSingleton(); Brawling(player)) {
+				return true;
+			}
+			for (const auto& handle : lists->highActorHandles) {
+				const auto actor = handle.get();
+				if (actor && actor.get() != a_dog && !actor->IsDead() && Brawling(actor.get()) && actor->GetPosition().GetDistance(from) < kBrawlNear) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void KeepOutOfBrawls(RE::Actor* a_dog)
+		{
+			const auto values = a_dog->AsActorValueOwner();
+			const auto npc = a_dog->GetActorBase();
+			if (!values || !npc) {
+				return;
+			}
+			const float own = static_cast<float>(npc->GetAssistanceLevel());
+			const bool  brawlOn = BrawlNear(a_dog);
+			if (!g_assistChecked) {
+				g_assistChecked = true;
+				if (!brawlOn && values->GetActorValue(RE::ActorValue::kAssistance) < own) {
+					values->SetActorValue(RE::ActorValue::kAssistance, own);
+					logs::info("Combat: assistance back to {:.0f} (saved while a brawl was on)", own);
+				}
+			}
+			if (brawlOn && !g_assistLowered) {
+				g_assistLowered = true;
+				values->SetActorValue(RE::ActorValue::kAssistance, 0.0f);
+				logs::info("Combat: a brawl or duel is on nearby; he stays out of it (assistance 0)");
+			} else if (!brawlOn && g_assistLowered) {
+				g_assistLowered = false;
+				values->SetActorValue(RE::ActorValue::kAssistance, own);
+				logs::info("Combat: the brawl is over; assistance back to {:.0f}", own);
+			}
+		}
+
 		// Game thread, as each of his attacks swings: a swing at someone he's sparing, or while he's called off, is cut short.
 		void OnSwing(RE::FormID a_dog)
 		{
@@ -155,7 +230,7 @@ namespace Canine::Combat
 			const auto target = dog->GetActorRuntimeData().currentCombatTarget.get();
 			const bool spared = target && target->GetFormID() != g_ordered && g_spared.contains(target->GetFormID()) &&
 			                    (target->AsActorState()->IsBleedingOut() || !Fighting(target.get(), dog, RE::PlayerCharacter::GetSingleton()));
-			if (g_calledOff || spared) {
+			if (g_calledOff || spared || SomeoneElsesBrawl(target.get(), dog)) {
 				// Ending the fight doesn't stop a bite already in the air: the dog's recoil interrupts it before the hit lands.
 				dog->NotifyAnimationGraph("recoilStart");
 				Stop(dog);
@@ -368,7 +443,7 @@ namespace Canine::Combat
 					it = g_spared.erase(it);  // gone (or a child): nothing to watch
 					continue;
 				}
-				if (Fighting(target, a_dog, a_player) && !target->AsActorState()->IsBleedingOut() && !g_calledOff) {
+				if (Fighting(target, a_dog, a_player) && !target->AsActorState()->IsBleedingOut() && !g_calledOff && !SomeoneElsesBrawl(target, a_dog)) {
 					logs::info("Combat: {} is up again, back at them", Name(target, "?"));
 					Bridge::PostEvent(std::format("{}'s hackles shoot up as {} staggers back to their feet.", Name(a_dog, "The dog"), Name(target, "they")),
 						a_dog->GetFormID(), target->GetFormID(), a_settings.narrate);
@@ -399,7 +474,7 @@ namespace Canine::Combat
 			for (const auto id : StrikersWithin(3s)) {
 				const auto striker = RE::TESForm::LookupByID<RE::Actor>(id);
 				if (!striker || striker == a_dog || striker->IsDead() || !striker->Is3DLoaded() || striker->IsPlayerTeammate() ||
-					striker->AsActorState()->IsBleedingOut() || Child(striker)) {
+					striker->AsActorState()->IsBleedingOut() || Child(striker) || SomeoneElsesBrawl(striker, a_dog)) {
 					continue;
 				}
 				const float distance = striker->GetPosition().GetDistance(a_dog->GetPosition());
@@ -604,6 +679,24 @@ namespace Canine::Combat
 		}
 		if (a_dog->AsActorState()->IsBleedingOut()) {
 			return;  // while he's down it's not his call who is spared
+		}
+		KeepOutOfBrawls(a_dog);
+		// Someone else's brawl or duel he was pulled into anyway: he drops it at once.
+		if (a_dog->IsInCombat()) {
+			const auto aim = a_dog->GetActorRuntimeData().currentCombatTarget.get();
+			if (aim && SomeoneElsesBrawl(aim.get(), a_dog)) {
+				if (g_ordered == aim->GetFormID()) {
+					g_ordered = 0;
+					g_orderedUntil.reset();
+				}
+				Stop(a_dog);
+				static RE::FormID told = 0;
+				if (told != aim->GetFormID()) {
+					told = aim->GetFormID();
+					logs::info("Combat: dropped a fight with {}, who is in a brawl or duel with someone else", Name(aim.get(), "?"));
+				}
+				return;
+			}
 		}
 		// The engine can still pull him into a fight with a child (following the player's lead, a brawl spilling over):
 		// he drops it at once.
@@ -856,6 +949,8 @@ namespace Canine::Combat
 		g_lastSwing.reset();
 		g_defendNudge.reset();
 		g_defendTold = 0;
+		g_assistLowered = false;  // the loaded save keeps its own value: checked against his record on the first tick
+		g_assistChecked = false;
 		g_spared.clear();
 		g_calledOff.reset();
 		{

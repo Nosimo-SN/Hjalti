@@ -25,6 +25,10 @@ namespace Canine::Sleep
 	// Debug: the next nap uses this style, whatever the place or weather (consumed by Choose).
 	void Force(std::optional<Style> a_style);
 
+	// The latest nap was started by debug.set "sleep ...": it isn't ended for being rested, so the animation can be
+	// watched even when he isn't tired.
+	bool LastForced();
+
 	// Game thread, every tick: keeps the SeverActions cold reading fresh (it can only be asked asynchronously).
 	void Update(RE::Actor* a_dog);
 

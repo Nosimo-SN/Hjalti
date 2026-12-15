@@ -8,6 +8,9 @@
 // petting (a hotkey, or optionally activating him) settles his need for affection.
 // A worker thread paces the ticks and reloads settings; the drives are stepped in tasks on the game thread.
 
+#include "ball.h"
+#include "ears.h"
+#include "magelight.h"
 #include "actions.h"
 #include "barklog.h"
 #include "soundcues.h"
@@ -18,13 +21,19 @@
 #include "hotkey.h"
 #include "inputs.h"
 #include "combat.h"
+#include "compat.h"
+#include "errand.h"
+#include "sphere.h"
 #include "mood.h"
 #include "progression.h"
 #include "runes.h"
+#include "runoff.h"
 #include "gifts.h"
 #include "senses.h"
 #include "settings.h"
+#include "settingspage.h"
 #include "sleep.h"
+#include "stink.h"
 #include "training.h"
 #include "watchdog.h"
 
@@ -107,8 +116,10 @@ namespace
 	void SetTargetRef(RE::FormID a_ref)
 	{
 		g_target.ref = a_ref;
+		Canine::SettingsPage::SetDog(a_ref);
 		Canine::Inputs::SetTarget(a_ref);
 		Canine::Behavior::SetTarget(a_ref);
+		Canine::Ears::SetTarget(a_ref);
 		g_lastPos.reset();
 	}
 
@@ -145,8 +156,10 @@ namespace
 			logs::info("Tracking any {} (the NPC record {:08X}); waiting for him to be loaded", a_settings.actor, g_target.base);
 			return;
 		}
+		Canine::SettingsPage::SetDog(g_target.ref);
 		Canine::Inputs::SetTarget(g_target.ref);
 		Canine::Behavior::SetTarget(g_target.ref);
+		Canine::Ears::SetTarget(g_target.ref);
 		g_lastPos.reset();
 		if (g_target.ref) {
 			logs::info("Tracking {} (runtime {:08X})", a_settings.actor, g_target.ref);
@@ -194,6 +207,7 @@ namespace
 
 		const auto s = Canine::SnapshotSettings();
 		ResolveTarget(s);
+		Canine::Ears::SetTarget(s.enabled ? g_target.ref : 0);
 
 		// debug.set applies once each time its text changes; whatever is there at startup is only remembered.
 		if (!g_lastDebugSet) {
@@ -232,6 +246,26 @@ namespace
 				} else {
 					logs::info("debug.set '{}': {}", s.debugSet, Canine::Actions::Pose(dog, *style) ? "posing" : "he can't now");
 				}
+			} else if (s.debugSet == "shake" || s.debugSet == "shake wet" || s.debugSet == "shake snow") {
+				const bool wet = s.debugSet == "shake wet";
+				const bool snow = s.debugSet == "shake snow";
+				logs::info("debug.set '{}': {}", s.debugSet, Canine::Actions::Shake(dog, "debug.set", wet, snow) ? "shaking" : "he can't now");
+			} else if (s.debugSet.starts_with("shake at ") && s.debugSet.size() > 9) {
+				const std::string who = s.debugSet.substr(9);
+				logs::info("debug.set '{}': {}", s.debugSet, Canine::Actions::ShakeAt(dog, who) ? "going over" : "he can't now");
+			} else if (s.debugSet.starts_with("sniff at ") && s.debugSet.size() > 9) {
+				const std::string what = s.debugSet.substr(9);
+				logs::info("debug.set '{}': {}", s.debugSet, Canine::Actions::SniffAt(dog, what) ? "going over" : "he can't now");
+			} else if (s.debugSet.size() == 5 && s.debugSet.starts_with("wet ") && s.debugSet[4] >= '1' && s.debugSet[4] <= '4') {
+				Canine::Actions::SetWetStage(s.debugSet[4] - '0');
+			} else if (s.debugSet == "stinkroll" || s.debugSet.starts_with("stinkroll ")) {
+				const std::string what = s.debugSet.size() > 10 ? s.debugSet.substr(10) : "";
+				logs::info("debug.set '{}': {}", s.debugSet, Canine::Actions::StinkRoll(dog, "debug.set", what) ? "rolling in it" : "he can't now");
+			} else if (s.debugSet == "sing" || s.debugSet == "sing 1" || s.debugSet == "sing 2") {
+				const int song = s.debugSet == "sing 1" ? 1 : s.debugSet == "sing 2" ? 2 : 0;
+				logs::info("debug.set '{}': {}", s.debugSet, Canine::Actions::SingTest(dog, song) ? "singing" : "he can't now");
+			} else if (s.debugSet == "wash") {
+				Canine::Stink::Wash(100.0f, "debug.set");
 			} else if (s.debugSet == "rollover") {
 				logs::info("debug.set 'rollover': {}", Canine::Actions::Rollover(dog, "debug.set") ? "rolling over" : "he can't now");
 			} else if (s.debugSet == "wiggle") {
@@ -252,6 +286,8 @@ namespace
 				                             s.debugSet == "growl sound" ? C::kGrowl : C::kWhine);
 			} else if (s.debugSet == "eat sound") {
 				Canine::SoundCues::Play(dog, Canine::SoundCues::Cue::kEat);
+			} else if (s.debugSet == "shake sound") {
+				Canine::SoundCues::Play(dog, Canine::SoundCues::Cue::kShakeWet);
 			} else if (s.debugSet == "frost step sound" || s.debugSet == "frost howl sound" || s.debugSet == "perseverance sound") {
 				using C = Canine::SoundCues::Cue;
 				Canine::SoundCues::Play(dog, s.debugSet == "frost step sound" ? C::kFrostStep : s.debugSet == "frost howl sound" ? C::kFrostHowl : C::kPerseverance);
@@ -285,6 +321,8 @@ namespace
 				Canine::Actions::DumpGraph(g_target.ref ? RE::TESForm::LookupByID<RE::Actor>(g_target.ref) : nullptr,
 					s.debugSet.size() > 6 ? std::string_view(s.debugSet).substr(6) : "now"sv);
 			} else if (Canine::Runes::ApplyDebugSet(s.debugSet)) {
+			} else if (Canine::RunOff::ApplyDebugSet(s.debugSet)) {
+			} else if (Canine::Errand::ApplyDebugSet(s.debugSet)) {
 			} else if (!s.debugSet.empty() && Canine::Drives::ApplyDebugSet(s.debugSet)) {
 				logs::info("debug.set '{}': {}", s.debugSet, Canine::Drives::Describe());
 			}
@@ -380,7 +418,11 @@ namespace
 		Canine::Progression::Update(actor, s);
 		Canine::Combat::Update(actor, s);
 		Canine::Runes::Update(actor, s);
+		Canine::RunOff::Update(actor, s);
 		Canine::Gifts::Update(actor, s);
+		Canine::Compat::Update(actor);
+		Canine::Sphere::Update(actor);
+		Canine::Errand::Update(actor);
 	}
 
 	// Game thread, from the hotkey poller.
@@ -410,7 +452,7 @@ namespace
 		int ticks = 0;
 		for (;;) {
 			std::this_thread::sleep_for(kTickInterval);
-			if (++ticks >= kReloadEveryTicks) {
+			if (++ticks >= kReloadEveryTicks || Canine::SettingsPage::TakeChanged()) {
 				ticks = 0;
 				ReloadSettings();
 			}
@@ -465,6 +507,8 @@ namespace
 
 	void ResetSession()
 	{
+		Canine::Ears::SetTarget(0);
+		Canine::Ears::SetTarget(g_target.ref);
 		Bridge::NewSession();
 		g_lastPos.reset();
 		g_lastReal.reset();
@@ -483,8 +527,13 @@ namespace
 		Canine::Sleep::ResetSession();
 		Canine::Combat::ResetSession();
 		Canine::Runes::ResetSession();
+		Canine::RunOff::ResetSession();
+		Canine::Errand::ResetSession();
+		Canine::Sphere::ResetSession();
 		Canine::Gifts::ResetSession();
 		Canine::Watchdog::ResetSession();
+		Canine::Magelight::OnGameLoaded();
+		Canine::Ball::OnGameLoaded();
 	}
 
 	void InitializeLog()
@@ -517,6 +566,7 @@ namespace
 				logs::warn("SkyrimNet API not found: drives still run, but nothing reaches SkyrimNet");
 			}
 			ReloadSettings();
+			Canine::SettingsPage::Start();
 			if (const auto events = RE::ScriptEventSourceHolder::GetSingleton()) {
 				events->AddEventSink<RE::TESSleepStartEvent>(SleepSink::GetSingleton());
 				events->AddEventSink<RE::TESSleepStopEvent>(SleepSink::GetSingleton());
@@ -524,10 +574,15 @@ namespace
 			Canine::Inputs::Register();
 			Canine::Actions::RegisterEvents();
 			Canine::Gifts::RegisterEvents();
+			Canine::RunOff::RegisterCommands();
+			Canine::Ball::Register();
+			Canine::Ball::InstallHooks();  // ears also use this hook when the ball feature is unavailable
+			Canine::Sphere::Register();
 			Hotkey::Start([] { SKSE::GetTaskInterface()->AddTask([] { OnPetHotkey(); }); });
 			std::thread(WorkerLoop).detach();
 			break;
 		case SKSE::MessagingInterface::kPreLoadGame:
+			Canine::Ears::SetTarget(0);
 			g_inGame = false;
 			Canine::Behavior::SetInGame(false);
 			// Replies still out belong to the game being left: from here on they are dropped, even mid-load.
@@ -566,16 +621,23 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		Canine::Training::Save(a_intfc);
 		Canine::Progression::Save(a_intfc);
 		Canine::Runes::Save(a_intfc);
+		Canine::RunOff::Save(a_intfc);
+		Canine::Stink::Save(a_intfc);
+		Canine::Sphere::Save(a_intfc);
 	});
 	serialization->SetLoadCallback([](SKSE::SerializationInterface* a_intfc) {
 		std::uint32_t type = 0, version = 0, length = 0;
 		while (a_intfc->GetNextRecordInfo(type, version, length)) {
 			if (Canine::Drives::LoadRecord(a_intfc, type, version) || Canine::Progression::LoadRecord(a_intfc, type, version) ||
-				Canine::Runes::LoadRecord(a_intfc, type, version)) {
+				Canine::Runes::LoadRecord(a_intfc, type, version) || Canine::RunOff::LoadRecord(a_intfc, type, version)) {
 				continue;
 			}
 			if (type == Canine::Training::kRecord) {
 				Canine::Training::LoadRecord(a_intfc, version);
+			} else if (type == Canine::Stink::kRecord) {
+				Canine::Stink::LoadRecord(a_intfc, version);
+			} else if (type == Canine::Sphere::kRecord) {
+				Canine::Sphere::LoadRecord(a_intfc, version);
 			}
 		}
 	});
@@ -584,6 +646,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		Canine::Training::Revert();
 		Canine::Progression::Revert();
 		Canine::Runes::Revert();
+		Canine::RunOff::Revert();
+		Canine::Stink::Revert();
+		Canine::Sphere::Revert();
 	});
 
 	if (!SKSE::GetMessagingInterface()->RegisterListener(OnMessage)) {

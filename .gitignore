@@ -1,6 +1,7 @@
 # build output and logs
 build/
 build-log*.txt
+build-*.log
 
 # editor / OS clutter
 .vs/
@@ -15,6 +16,13 @@ dist/*.zip
 art-reference/
 oar/vanilla/
 oar/out/
+
+# local only: working notes, vanilla source files and generated sphere output, and assets for a look that isn't released
+docs/
+*.before-*
+assets/ear-physics/
+assets/sphere/*
+!assets/sphere/build_sphere.py
 
 # local copies of other mods' prompts with personal tweaks (never shipped; see tools/package_release.py)
 skyrimnet/nosimo.canine_drives/prompts/submodules/character_bio/0005_sexlab_variables.prompt

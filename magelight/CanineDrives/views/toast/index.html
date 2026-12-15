@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- Canine Drives toast: a transparent, click-through fullscreen HUD page; window.toast(json) shows one card. -->
+<style>
+	html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+	#card {
+		position: absolute; left: 50%; top: 18%;
+		transform: translate(-50%, -12px);
+		min-width: 420px; max-width: 620px;
+		padding: 18px 34px 20px;
+		text-align: center;
+		color: #e8e2d4;
+		font-family: "Futura Condensed", "Trebuchet MS", sans-serif;
+		background: radial-gradient(ellipse at center, rgba(12, 14, 18, 0.88) 0%, rgba(12, 14, 18, 0.72) 70%, rgba(12, 14, 18, 0) 100%);
+		opacity: 0;
+		transition: opacity 600ms ease, transform 600ms ease;
+	}
+	#card.on { opacity: 1; transform: translate(-50%, 0); }
+	#kicker { font-size: 15px; letter-spacing: 4px; text-transform: uppercase; color: #b9a77a; }
+	#title { margin: 6px 0 8px; font-size: 32px; letter-spacing: 2px; text-transform: uppercase; color: #f4efe2;
+		text-shadow: 0 0 12px rgba(150, 190, 255, 0.35); }
+	.rule { height: 1px; margin: 0 auto; width: 70%;
+		background: linear-gradient(90deg, rgba(185, 167, 122, 0), rgba(185, 167, 122, 0.9), rgba(185, 167, 122, 0)); }
+	#body { margin-top: 10px; font-size: 17px; line-height: 1.35; color: #d6d0c2; }
+
+	/* The throw's wind-up meter: low centre, fills itself over the full-charge time. */
+	#meter {
+		position: absolute; left: 50%; top: 70%;
+		transform: translateX(-50%);
+		width: 340px; text-align: center;
+		font-family: "Futura Condensed", "Trebuchet MS", sans-serif;
+		opacity: 0; transition: opacity 180ms ease;
+	}
+	#meter.on { opacity: 1; }
+	#meter.out { opacity: 0; transition: opacity 500ms ease 150ms; }
+	#meterLabel { font-size: 13px; letter-spacing: 4px; text-transform: uppercase; color: #b9a77a; margin-bottom: 5px; }
+	#track {
+		height: 10px; padding: 2px;
+		border: 1px solid rgba(185, 167, 122, 0.85);
+		background: rgba(10, 12, 16, 0.65);
+		box-shadow: 0 0 8px rgba(0, 0, 0, 0.6);
+	}
+	#fill {
+		height: 100%; width: 0%;
+		background: linear-gradient(90deg, #6f8fb8, #b9d4ff);
+		box-shadow: 0 0 6px rgba(150, 190, 255, 0.6);
+	}
+	#meter.full #fill { background: linear-gradient(90deg, #b9d4ff, #ffffff); box-shadow: 0 0 12px rgba(200, 225, 255, 0.95); }
+</style>
+</head>
+<body>
+<div id="card">
+	<div id="kicker"></div>
+	<div id="title"></div>
+	<div class="rule"></div>
+	<div id="body"></div>
+</div>
+<div id="meter">
+	<div id="meterLabel">Wind up</div>
+	<div id="track"><div id="fill"></div></div>
+</div>
+<script>
+	var hideTimer = null;
+	window.toast = function (json) {
+		var d = {};
+		try { d = JSON.parse(json); } catch (e) { d = { title: String(json) }; }
+		var card = document.getElementById("card");
+		document.getElementById("kicker").textContent = d.kicker || "";
+		document.getElementById("title").textContent = d.title || "";
+		document.getElementById("body").textContent = d.body || "";
+		card.classList.remove("on");
+		void card.offsetWidth;  // restart the fade
+		card.classList.add("on");
+		if (hideTimer) { clearTimeout(hideTimer); }
+		hideTimer = setTimeout(function () { card.classList.remove("on"); }, d.ms || 5500);
+	};
+
+	// Wind-up meter. chargeStart({delay, full}): empty until delay ms after the press, full at full ms.
+	var chargeRaf = null, chargeT0 = 0, chargeDelay = 100, chargeFull = 1200;
+	function chargeFrame() {
+		var t = Date.now() - chargeT0;
+		var f = Math.max(0, Math.min(1, (t - chargeDelay) / (chargeFull - chargeDelay)));
+		document.getElementById("fill").style.width = (f * 100).toFixed(1) + "%";
+		var meter = document.getElementById("meter");
+		if (f >= 1) { meter.classList.add("full"); } else { meter.classList.remove("full"); }
+		chargeRaf = requestAnimationFrame(chargeFrame);
+	}
+	window.chargeStart = function (json) {
+		var d = {};
+		try { d = JSON.parse(json); } catch (e) {}
+		chargeDelay = d.delay || 100;
+		chargeFull = Math.max(chargeDelay + 1, d.full || 1200);
+		chargeT0 = Date.now();
+		var meter = document.getElementById("meter");
+		meter.classList.remove("out", "full");
+		meter.classList.add("on");
+		if (chargeRaf) { cancelAnimationFrame(chargeRaf); }
+		chargeFrame();
+	};
+	window.chargeEnd = function () {
+		if (chargeRaf) { cancelAnimationFrame(chargeRaf); chargeRaf = null; }
+		var meter = document.getElementById("meter");
+		meter.classList.add("out");
+		meter.classList.remove("on");
+	};
+</script>
+</body>
+</html>

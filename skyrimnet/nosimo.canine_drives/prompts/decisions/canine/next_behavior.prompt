@@ -28,7 +28,7 @@ Needs, 0-100 (higher = stronger): hunger {{ hunger }}, wants affection {{ affect
 Decide what {{ dog.name }} does right now, as an ordinary dog would. His strongest need usually wins, but a dog also just lies about or watches the world a lot of the time: when no need is pressing, or he did the same thing a few minutes ago, choose idle.
 [ criteria ]
 idle: he carries on as he is, watching, sniffing the air, or lying about. Right when nothing is pressing.
-beg: he sits in front of {{ playerName }} and whines for food. Right when hunger is strong (about 50 or more).
+beg: he sits in front of {{ playerName }} and whines for food. Right when hunger is strong (about 50 or more){% if preyNearby or fishNearby or foodNearby or carcassNearby %} and he can't get a meal himself; with food to find or catch close by, a hungry dog goes after it rather than begging{% endif %}.
 nap: he lies down and dozes off. Right when tiredness is strong (about 60 or more) and the moment is calm.
 seek_affection: he presses against {{ playerName }}'s legs and nudges for a scratch. Right when he wants affection or misses {{ playerName }} (about 50 or more).
 play: he races about in a mad, happy run around {{ playerName }}, barking. Right when restlessness is strong (about 55 or more) and tiredness is below about 70.

@@ -5,7 +5,7 @@
 Usage: python -I package_release.py <project root> <Hjalti mod folder>
   e.g. python -I tools/package_release.py . H:/CSVO/mods/SkyrimNet_Hjalti
 Writes dist/Hjalti_CanineDrives_<version>.zip, the version taken from the layer's manifest.json:
-  SN_Dog.esp, meshes/, textures/                                 (Hjalti himself)
+  SN_Dog.esp, SEQ/SN_Dog.seq, meshes/, textures/                 (Hjalti himself)
   meshes/actors/canine/animations/OpenAnimationReplacer/Canine Drives/...   (his animations, our own builds)
   Sound/FX/CanineDrives/*.wav                                    (his voice and ability sounds, made with ElevenLabs)
   SKSE/Plugins/CanineDrives.dll (+ licence files)
@@ -59,11 +59,14 @@ def oar_config(src):
 entries = {}  # path in zip -> source
 rewritten = {}  # path in zip -> bytes, for files changed on the way in
 entries["SN_Dog.esp"] = dog / "SN_Dog.esp"
+entries["SEQ/SN_Dog.seq"] = dog / "SEQ/SN_Dog.seq"  # start-game quests: his dialogue lines need it
 for sub in ("meshes", "textures", "Sound"):
     for f in (dog / sub).rglob("*"):
         if not f.is_file():
             continue
         parts = f.relative_to(dog).parts
+        if "Physics" in parts:  # ear physics for a mesh that isn't in this release; nothing here refers to it
+            continue
         if OAR in parts:
             i = parts.index(OAR)
             submod = parts[i + 2] if len(parts) > i + 3 else ""   # .../OpenAnimationReplacer/Canine Drives/<submod>/...
@@ -72,6 +75,9 @@ for sub in ("meshes", "textures", "Sound"):
             if f.name == "config.json":
                 rewritten[f.relative_to(dog).as_posix()] = oar_config(f)
         entries[f.relative_to(dog).as_posix()] = f
+for f in (root / "magelight").rglob("*"):  # the Magelight UI toast page (Data/Magelight/CanineDrives/...)
+    if f.is_file():
+        entries["Magelight/" + f.relative_to(root / "magelight").as_posix()] = f
 entries["SKSE/Plugins/CanineDrives.dll"] = root / "build/CanineDrives.dll"
 entries["SKSE/Plugins/CanineDrives_LICENSE.txt"] = root / "LICENSE"
 entries["SKSE/Plugins/CanineDrives_THIRD_PARTY_NOTICES.md"] = root / "THIRD_PARTY_NOTICES.md"

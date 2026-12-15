@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Nosimo-SN. Part of Canine Drives.
 #include "soundcues.h"
 
+#include "actions.h"
 #include "progression.h"
 
 
@@ -17,7 +18,7 @@ namespace Canine::SoundCues
 			const char* payload;
 			RE::FormID  descriptor;  // in SN_Dog.esp
 		};
-		constexpr std::array<Set, 13> g_sets{ {
+		constexpr std::array<Set, 21> g_sets{ {
 			{ "sneeze", "CanineDrivesSneeze", 0x000819 },
 			{ "sniff", "CanineDrivesSniff", 0x00081A },
 			{ "big sniff", "CanineDrivesSniffBig", 0x00081B },
@@ -31,6 +32,14 @@ namespace Canine::SoundCues
 			{ "Frost Step", "CanineDrivesFrostStep", 0x000823 },
 			{ "Frost Howl", "CanineDrivesFrostHowl", 0x000824 },
 			{ "Perseverance", "CanineDrivesPerseverance", 0x000825 },
+			{ "wet shake", "CanineDrivesShakeWet", 0x000826 },
+			{ "stink roll", "CanineDrivesStinkRoll", 0x000828 },
+			{ "thump", "CanineDrivesThump", 0x000829 },
+			{ "happy whine", "CanineDrivesHappyWhine", 0x00082A },
+			{ "song 1", "CanineDrivesSing1", 0x00082B },
+			{ "song 2", "CanineDrivesSing2", 0x00082C },
+			{ "sleep breathing", "CanineDrivesSleep", 0x00082D },
+			{ "downed whine", "CanineDrivesWhineDowned", 0x000831 },
 		} };
 		constexpr auto kPlugin = "SN_Dog.esp"sv;
 		constexpr auto kSneezeFallback = std::chrono::milliseconds(800);  // the sneeze marker sits at 0.70 s
@@ -51,6 +60,28 @@ namespace Canine::SoundCues
 		};
 		std::optional<Chewing> g_chew;
 
+		// Sleep breathing (2026-11-20): one 30 s take after another while he's asleep, faded in and out (game thread).
+		RE::BSSoundHandle g_sleepHandle;
+		RE::FormID        g_sleepDog = 0;
+		constexpr std::uint16_t kSleepFadeIn = 1500, kSleepFadeNext = 600, kSleepFadeOut = 1200;
+
+		void StartSleepTake(RE::Actor* a_dog, std::uint16_t a_fade)
+		{
+			const auto& set = g_sets[static_cast<std::size_t>(Cue::kSleep)];
+			const auto  data = RE::TESDataHandler::GetSingleton();
+			const auto  descriptor = data ? data->LookupForm<RE::BGSSoundDescriptorForm>(set.descriptor, kPlugin) : nullptr;
+			const auto  audio = RE::BSAudioManager::GetSingleton();
+			const auto  node = a_dog ? a_dog->Get3D() : nullptr;
+			if (!descriptor || !audio || !node || !audio->GetSoundHandle(g_sleepHandle, descriptor) || !g_sleepHandle.IsValid()) {
+				logs::info("Sound: sleep breathing not played ({})", !descriptor ? "its sound record isn't in SN_Dog.esp" : "no handle");
+				g_sleepDog = 0;
+				return;
+			}
+			g_sleepHandle.SetPosition(a_dog->GetPosition());
+			g_sleepHandle.SetObjectToFollow(node);
+			g_sleepHandle.FadeInPlay(a_fade);
+		}
+
 		// His voice deepens as he grows (Progression::VoicePitch): barks and growls fully, whines by a share, sneezes and
 		// sniffs never.
 		float PitchFor(Cue a_cue)
@@ -63,6 +94,8 @@ namespace Canine::SoundCues
 			case Cue::kWhine:
 			case Cue::kWhinePout:
 			case Cue::kWhineSad:
+			case Cue::kHappyWhine:
+			case Cue::kWhineDowned:
 				{
 					const auto s = SnapshotSettings();
 					const float full = g_pitchOverride > 0.0f ? g_pitchOverride : Progression::VoicePitch(s);
@@ -96,6 +129,13 @@ namespace Canine::SoundCues
 				const std::string_view payload = a_event && a_event->payload.c_str() ? a_event->payload.c_str() : "";
 				const auto             cue = tag.starts_with("SoundPlay"sv) ? CueFor(tag, payload) : std::nullopt;
 				if (!cue) {
+					// the shake clip's spray moment (no sound of its own: the wet sound has its own marker)
+					if ((tag == "SoundPlay"sv && payload == "CanineDrivesShakeStart"sv) || tag == "SoundPlay.CanineDrivesShakeStart"sv) {
+						if (const auto holder = a_event->holder ? a_event->holder->As<RE::Actor>() : nullptr) {
+							const auto id = holder->GetFormID();
+							SKSE::GetTaskInterface()->AddTask([id] { Actions::ShakeMarker(id); });
+						}
+					}
 					return RE::BSEventNotifyControl::kContinue;
 				}
 				const auto dog = a_event->holder ? a_event->holder->As<RE::Actor>() : nullptr;
@@ -173,8 +213,34 @@ namespace Canine::SoundCues
 		g_registered.reset();
 	}
 
+	void SleepBreathing(RE::Actor* a_dog, bool a_on)
+	{
+		if (a_on && a_dog) {
+			if (g_sleepDog == a_dog->GetFormID() && g_sleepHandle.IsValid() && g_sleepHandle.IsPlaying()) {
+				return;
+			}
+			g_sleepDog = a_dog->GetFormID();
+			StartSleepTake(a_dog, kSleepFadeIn);
+			logs::info("Sound: sleep breathing on");
+		} else if (g_sleepDog) {
+			g_sleepDog = 0;
+			if (g_sleepHandle.IsValid()) {
+				g_sleepHandle.FadeOutAndRelease(kSleepFadeOut);
+			}
+			logs::info("Sound: sleep breathing off");
+		}
+	}
+
 	void Update(RE::Actor* a_dog)
 	{
+		// sleep breathing: the next take as each one ends, while he still sleeps
+		if (g_sleepDog && !(g_sleepHandle.IsValid() && g_sleepHandle.IsPlaying())) {
+			if (const auto dog = RE::TESForm::LookupByID<RE::Actor>(g_sleepDog); dog && dog->Is3DLoaded()) {
+				StartSleepTake(dog, kSleepFadeNext);
+			} else {
+				g_sleepDog = 0;
+			}
+		}
 		if (g_chew) {
 			const auto now = Clock::now();
 			const auto dog = RE::TESForm::LookupByID<RE::Actor>(g_chew->dog);

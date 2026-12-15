@@ -7,7 +7,11 @@
 #include "combat.h"
 #include "progression.h"
 #include "runes.h"
+#include "runoff.h"
+#include "stink.h"
 #include "gifts.h"
+#include "errand.h"
+#include "sphere.h"
 
 #include <chrono>
 #include <set>
@@ -89,6 +93,13 @@ namespace Canine::Senses
 			return a_count > 1 ? std::format("{}, more than one", kind) : kind;
 		}
 
+		constexpr float kScentClose = 1200.0f;   // nearer: he sniffs the ground; farther: the air
+
+		const char* DistanceWords(float a_distance)
+		{
+			return a_distance < kScentClose ? "close by" : a_distance < 2500.0f ? "not far" : a_distance < 4500.0f ? "some way off" : "far off";
+		}
+
 		// Where something is, as the player faces.
 		std::string Direction(RE::Actor* a_player, const RE::NiPoint3& a_where)
 		{
@@ -114,9 +125,13 @@ namespace Canine::Senses
 			const auto  lists = RE::ProcessLists::GetSingleton();
 			if (a_settings.smellEnabled && lists && a_dog->Is3DLoaded() && !a_dog->IsDead() && !a_player->IsInCombat()) {
 				const float range = static_cast<float>(a_settings.smellRange);
-				RE::Actor*  nearest = nullptr;
-				float       nearestDistance = range;
-				int         count = 0;
+				// Two kinds of scent (2026-11-19): a threat (a hostile person, or a creature that will attack: aggression
+				// above 0) and an animal that won't (elk and deer, whatever their faction says, and the plainly peaceful
+				// ones). People who aren't hostile aren't news (a town would never be quiet). A threat in range wins.
+				RE::Actor* nearThreat = nullptr;
+				RE::Actor* nearAnimal = nullptr;
+				float      threatAt = range, animalAt = range;
+				int        threats = 0, animals = 0;
 				// The fully active actors near the player, and the next tier out (still loaded, updated less often).
 				std::vector<RE::Actor*> actors;
 				for (const auto* list : { &lists->highActorHandles, &lists->middleHighActorHandles }) {
@@ -127,23 +142,35 @@ namespace Canine::Senses
 					}
 				}
 				for (const auto actor : actors) {
-					if (!actor || actor == a_dog || actor->IsPlayerRef() || actor->IsDead() || !actor->Is3DLoaded() ||
-						!(actor->IsHostileToActor(a_player) || actor->IsHostileToActor(a_dog))) {
+					if (!actor || actor == a_dog || actor->IsPlayerRef() || actor->IsDead() || !actor->Is3DLoaded() || actor->IsPlayerTeammate()) {
 						continue;
 					}
 					const float distance = actor->GetPosition().GetDistance(a_dog->GetPosition());
 					if (distance > range) {
 						continue;
 					}
-					++count;
-					if (distance <= nearestDistance) {
-						nearest = actor;
-						nearestDistance = distance;
+					const bool person = HasRaceKeyword(actor, kActorTypeNPC);
+					const bool hostile = actor->IsHostileToActor(a_player) || actor->IsHostileToActor(a_dog);
+					const auto values = actor->AsActorValueOwner();
+					const bool attacks = !values || values->GetActorValue(RE::ActorValue::kAggression) > 0.0f;
+					if (hostile && (person || attacks)) {
+						++threats;
+						if (distance <= threatAt) {
+							nearThreat = actor;
+							threatAt = distance;
+						}
+					} else if (!person) {
+						++animals;
+						if (distance <= animalAt) {
+							nearAnimal = actor;
+							animalAt = distance;
+						}
 					}
 				}
-				// Prey (an animal that won't fight, like an elk) gets an eager whine; anything else a growl.
-				const auto owner = nearest ? nearest->AsActorValueOwner() : nullptr;
-				const bool prey = nearest && !HasRaceKeyword(nearest, kActorTypeNPC) && owner && owner->GetActorValue(RE::ActorValue::kAggression) <= 0.0f;
+				const bool prey = nearThreat == nullptr;   // nothing dangerous about: the animal's scent is the one
+				RE::Actor* nearest = prey ? nearAnimal : nearThreat;
+				const float nearestDistance = prey ? animalAt : threatAt;
+				const int   count = prey ? animals : threats;
 				sensed = nearest != nullptr;
 				// A scent is news for a moment, then old: without this, a field full of animals keeps it in every line he
 				// speaks. Something new opens a short window, then the air goes quiet for a while; only a threat that's
@@ -159,26 +186,35 @@ namespace Canine::Senses
 					!Actions::Napping() && !Actions::Roaming() && (!g_lastAlert || now - *g_lastAlert >= kAlertCooldown)) {
 					g_alerted.insert(nearest->GetFormID());
 					g_lastAlert = now;
-					logs::info("Smell: reacting to {} ({})", Name(nearest, "?"), prey ? "prey: whine" : "threat: growl");
-					Actions::ScentAlert(a_dog, !prey, Direction(a_player, nearest->GetPosition()));
+					// What you see: close, nose to the ground; farther, nose up into the air; then a growl at a threat or
+					// a whine at an animal. What SkyrimNet gets: exactly what he smells, how far and which way.
+					const bool close = nearestDistance < kScentClose;
+					const auto dogName = Name(a_dog, "The dog");
+					const auto where = std::format("{}, {} and {}", ScentOf(nearest, count), DistanceWords(nearestDistance),
+						Direction(a_player, nearest->GetPosition()));
+					const auto line = std::format("{} {}, then {}: he smells {}.", dogName,
+						close ? "puts his nose to the ground and works a scent" : "lifts his nose and samples the air",
+						prey ? "gives a soft, interested whine" : "growls low, hackles up", where);
+					logs::info("Smell: reacting to {} ({}, {})", Name(nearest, "?"), close ? "close: ground sniff" : "distant: air sniff",
+						prey ? "whine" : "growl");
+					Actions::ScentAlert(a_dog, !prey, close, line, a_settings.scentNarrate);
 				}
 				if (nearest) {
 					const auto dogName = Name(a_dog, "The dog");
-					const auto distance = nearestDistance < 1200.0f ? "close by" : nearestDistance < 2500.0f ? "not far" :
-					                      nearestDistance < 4500.0f ? "some way off" : "far off";
 					if (news) {
-						fact = std::format("{}'s nose has caught a scent that {}: {}, {} and {}.", dogName, prey ? "has him eager to chase" : "puts his hackles up",
-							ScentOf(nearest, count), distance, Direction(a_player, nearest->GetPosition()));
+						fact = std::format("{}'s nose has caught a scent that {}: {}, {} and {}.", dogName, prey ? "catches his interest" : "puts his hackles up",
+							ScentOf(nearest, count), DistanceWords(nearestDistance), Direction(a_player, nearest->GetPosition()));
 					}
 					const auto log = std::format("{} ({})", Name(nearest, "?"), count);
 					if (log != g_lastScentLog) {
-						logs::info("Smell: {} hostile within {:.0f}, nearest {} at {:.0f}", count, range, Name(nearest, "?"), nearestDistance);
+						logs::info("Smell: {} {} within {:.0f}, nearest {} at {:.0f}", count, prey ? "animal(s)" : "threat(s)", range, Name(nearest, "?"),
+							nearestDistance);
 						g_lastScentLog = log;
 					}
 				}
 			}
 			if (!sensed && !g_lastScentLog.empty()) {
-				logs::info("Smell: nothing hostile on the air any more");
+				logs::info("Smell: nothing on the air any more");
 				g_lastScentLog.clear();
 				g_alerted.clear();
 				g_scentNoted.clear();
@@ -317,6 +353,18 @@ namespace Canine::Senses
 		if (!out.empty()) {
 			out += "\n";
 		}
+		if (const auto sleep = Actions::SleepFact(a_actor->GetDisplayFullName()); !sleep.empty()) {
+			out += sleep + "\n";
+		}
+		if (const auto errand = Errand::Fact(); !errand.empty()) {
+			out += errand + "\n";
+		}
+		if (const auto sphere = Sphere::Fact(a_actor->GetDisplayFullName()); !sphere.empty()) {
+			out += sphere + "\n";
+		}
+		if (const auto away = RunOff::Fact(); !away.empty()) {
+			out += away + "\n";
+		}
 		if (const auto runes = Runes::Fact(); !runes.empty()) {
 			out += runes + "\n";
 		}
@@ -328,6 +376,12 @@ namespace Canine::Senses
 		}
 		if (const auto forage = Actions::ForageFact(); !forage.empty()) {
 			out += forage + "\n";
+		}
+		if (const auto coat = Actions::WetFact(a_actor->GetDisplayFullName()); !coat.empty()) {
+			out += coat + "\n";
+		}
+		if (const auto stink = Stink::Fact(a_actor->GetDisplayFullName()); !stink.empty()) {
+			out += stink + "\n";
 		}
 		std::scoped_lock lock(g_lock);
 		for (const auto* line : { &g_warming, &g_scent, &g_music }) {

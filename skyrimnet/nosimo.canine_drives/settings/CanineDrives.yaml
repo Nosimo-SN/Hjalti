@@ -1,6 +1,6 @@
 plugin:
   name: "Canine Drives"
-  version: "0.26.7"
+  version: "0.26.36"
   description: >-
     Bodily needs for a dog companion: hunger, affection, restlessness, tiredness and missing you. They rise
     and fall with game time and what the dog is doing, are saved with your game, and his strongest needs
@@ -10,7 +10,48 @@ plugin:
 
 schema:
   fields:
-    # --- General -------------------------------------------------------------------------------------
+    # --- Debug ------------------------------------------------------------------------------------------
+    - name: "Set Drives"
+      path: "debug.set"
+      type: "string"
+      description: "For testing: e.g. hunger=80, tired=90 (or all=50). Applied once each time you change this text while playing. graph <label> (e.g. graph lying) writes his animation state to the log instead. bark makes him bark now; bark sound plays only the husky bark sound. sleep makes him nap now (the style picked as usual); sleep relax, sleep guarded or sleep cold forces that sleep style for this nap. playbow makes him play bow now; wiggle does the happy wiggle; rollover has him roll right over; sing (or sing 1, sing 2) has him sit and howl one of his songs, no bard needed; stinkroll (or stinkroll <what>, e.g. stinkroll a dead fish) has him roll in something foul; wash washes the smell off him; shake, shake wet or shake snow has him shake himself off; wet 1 to wet 4 sets how wet his coat is (1 dry, 4 soaked; 4 also has him shake on his own 5 s later); shake at <name> has him walk over to them and shake himself off beside them (only while wet); sniff at <name> has him go over and sniff that person, creature or thing (a body, a chest, a bedroll); tilt does the curious head tilt; sniffground has him nose the ground; sniffair has him sample the air; sneeze makes him sneeze; happybark, angrybark, growl, pout or sadwhine has him voice that; sneeze sound, sniff sound, big sniff sound, bark sound, angry bark sound, growl sound, whine sound, eat sound, shake sound, frost step sound, frost howl sound or perseverance sound plays only that sound; pitch 1.2 plays his voice at that pitch (pitch off: his level's again); pose relax, pose guarded or pose cold has him lie in that pose, awake."
+      defaultValue: ""
+      category: "Debug"
+
+    - name: "Log Barks"
+      path: "debug.log_barks"
+      type: "bool"
+      description: "Write each idle he starts and each bark or sound animation event to CanineDrives.log, to trace where a bark came from."
+      defaultValue: true
+      category: "Debug"
+
+    - name: "Log Combat"
+      path: "debug.log_combat"
+      type: "bool"
+      description: "Write his fights to CanineDrives.log: the hits he takes (one line per attacker and weapon or spell each second), each attack he swings, and his combat state once a second."
+      defaultValue: false
+      category: "Debug"
+
+    - name: "Log Drives"
+      path: "debug.log_changes"
+      type: "bool"
+      description: "Write the drives to CanineDrives.log (next to skse64.log) every game hour."
+      defaultValue: false
+      category: "Debug"
+
+    # --- General ----------------------------------------------------------------------------------------
+    - name: "Liveliness"
+      path: "general.liveliness"
+      type: "select"
+      description: "How much of the room's attention he takes. Calm: he keeps to himself, decides something on his own every 5-10 minutes, never barks at random, and his meals, pets and doings pass quietly instead of drawing reactions. Normal: an attentive dog who acts on his own every 2-4 minutes. Full Husky: all husky, all the time (every 45-90 seconds, quick to sing, sniff and get petted) - the centre of attention. Custom: use the individual settings below. Any choice but Custom overrides these: Behavior Loop Check Every (min and max seconds), Quiet For and Confidence Needed; As Narration; Quiet Barks; NPC Pet Cooldown; Hunt Cooldown; Sing Cooldown; Smell Quiet Time."
+      defaultValue: "Normal"
+      options:
+        - Calm
+        - Normal
+        - Full Husky
+        - Custom
+      category: "General"
+
     - name: "Enabled"
       path: "general.enabled"
       type: "bool"
@@ -25,7 +66,7 @@ schema:
       defaultValue: "SN_Dog.esp|0x800"
       category: "General"
 
-    # --- Rates ---------------------------------------------------------------------------------------
+    # --- Rates ------------------------------------------------------------------------------------------
     - name: "Hunger Rise"
       path: "hunger.rate"
       type: "float"
@@ -143,7 +184,7 @@ schema:
       max: 10000.0
       category: "Rates"
 
-    # --- Combat --------------------------------------------------------------------------------------
+    # --- Combat -----------------------------------------------------------------------------------------
     - name: "Hunger in Combat"
       path: "combat.hunger_mult"
       type: "float"
@@ -171,7 +212,21 @@ schema:
       max: 5.0
       category: "Combat"
 
-    # --- Feeding -------------------------------------------------------------------------------------
+    - name: "Spare the Beaten"
+      path: "combat.spare_beaten"
+      type: "bool"
+      description: "He lets go of an enemy who yields or goes down beaten (bleedout), instead of biting them to death. Telling him to 'leave it' or 'back off' mid-fight calls him off too."
+      defaultValue: true
+      category: "Combat"
+
+    - name: "Combat Awareness"
+      path: "combat.awareness"
+      type: "bool"
+      description: "While he or you are fighting, his prompt lists who is in the fight within about 3000 units and how they're doing, in plain words: hurt or winded, low on magic, who they're going for, how far off. It can shape what he does, such as who he picks to attack. Adds a few lines to his prompt during fights only."
+      defaultValue: true
+      category: "Combat"
+
+    # --- Feeding ----------------------------------------------------------------------------------------
     - name: "Hunger per Food Item"
       path: "feeding.per_item"
       type: "float"
@@ -217,7 +272,7 @@ schema:
       max: 2
       category: "Feeding"
 
-    # --- Petting -------------------------------------------------------------------------------------
+    # --- Petting ----------------------------------------------------------------------------------------
     - name: "Pet Hotkey"
       path: "petting.hotkey"
       type: "hotkey"
@@ -286,7 +341,7 @@ schema:
       defaultValue: false
       category: "Petting"
 
-    # --- Behavior Loop -------------------------------------------------------------------------------
+    # --- Behavior Loop ----------------------------------------------------------------------------------
     - name: "Behavior Loop"
       path: "loop.enabled"
       type: "bool"
@@ -330,7 +385,7 @@ schema:
       max: 1.0
       category: "Behavior Loop"
 
-    # --- Hearing -------------------------------------------------------------------------------------
+    # --- Hearing ----------------------------------------------------------------------------------------
     - name: "Hearing"
       path: "perception.enabled"
       type: "bool"
@@ -372,7 +427,7 @@ schema:
       max: 1.0
       category: "Hearing"
 
-    # --- Training ------------------------------------------------------------------------------------
+    # --- Training ---------------------------------------------------------------------------------------
     - name: "Training"
       path: "training.enabled"
       type: "bool"
@@ -389,7 +444,7 @@ schema:
       max: 1000.0
       category: "Training"
 
-    # --- Dreams --------------------------------------------------------------------------------------
+    # --- Dreams -----------------------------------------------------------------------------------------
     - name: "Dreams"
       path: "dreams.enabled"
       type: "bool"
@@ -406,7 +461,7 @@ schema:
       max: 60.0
       category: "Dreams"
 
-    # --- Events --------------------------------------------------------------------------------------
+    # --- Events -----------------------------------------------------------------------------------------
     - name: "Tell SkyrimNet"
       path: "events.enabled"
       type: "bool"
@@ -474,6 +529,65 @@ schema:
       max: 3600.0
       category: "Events"
 
+    - name: "Run-off: Enabled"
+      path: "runoff.enabled"
+      type: "bool"
+      description: "Now and then he slips away on his own: he wanders off to an inn or a spot of his for a few days, then comes looking for you. Off: he never leaves on his own (one already under way runs its course)."
+      defaultValue: true
+      category: "Run-off"
+
+    - name: "Run-off: Days Between"
+      path: "runoff.cooldown_days"
+      type: "float"
+      description: "Game days he stays with you after coming back before he can feel the urge to wander again, once he knows you. While he's new to you he's off sooner: about 1 day after you meet, then 3 and 5 after his first two trips home, then this (never more than this)."
+      defaultValue: 7.0
+      min: 0.0
+      max: 60.0
+      category: "Run-off"
+
+    - name: "Run-off: Chance (%)"
+      path: "runoff.chance"
+      type: "float"
+      description: "Once the wait is over (see Days Between), each game hour he's with you (fast travel, waiting and sleeping count) is a roll with this chance that he gets the urge to leave. He then slips away the next time you aren't watching him, when he isn't fighting, hurt or busy with something of his own (not from Solstheim)."
+      defaultValue: 0.5
+      min: 0.0
+      max: 100.0
+      category: "Run-off"
+
+    - name: "Run-off: Restlessness Growth (%)"
+      path: "runoff.growth"
+      type: "float"
+      description: "Added to the chance after each hour he stays, so the longer he goes without a wander the likelier one gets; back to the plain chance once he has left. With the defaults he leaves about 16 game hours after the wait, rarely more than a day and a half."
+      defaultValue: 0.5
+      min: 0.0
+      max: 100.0
+      category: "Run-off"
+
+    - name: "Run-off: As Narration"
+      path: "runoff.narrate"
+      type: "bool"
+      description: "When he slips away on a run-off (he wanders off to an inn for a few days and comes back), a companion or someone near you notices he's gone, as a narration they react to aloud, so you know he left on purpose. Off: a quiet event the people nearby remember. A notification shows either way."
+      defaultValue: true
+      category: "Run-off"
+
+    - name: "Run-off: Travel Speed Boost (%)"
+      path: "runoff.speed_boost"
+      type: "float"
+      description: "Added to his speed while he's on his way on a run-off, so he gets a real head start (taken off again when he arrives). While he's travelling he also keeps out of fights: he won't start one himself. At his destination, and on his way back, he fights as usual."
+      defaultValue: 50.0
+      min: 0.0
+      max: 200.0
+      category: "Run-off"
+
+    - name: "Run-off: Days Away"
+      path: "runoff.days"
+      type: "float"
+      description: "Game days he spends at his destination before he comes looking for you. When he finds you he greets you and waits to be taken back (recruit him as usual); walk off without him and after an hour he gives up and wanders off somewhere new."
+      defaultValue: 3.0
+      min: 0.0
+      max: 30.0
+      category: "Run-off"
+
     - name: "Hunting"
       path: "events.hunting"
       type: "bool"
@@ -497,6 +611,20 @@ schema:
       defaultValue: 3.0
       min: 0.0
       max: 20.0
+      category: "Events"
+
+    - name: "Shake Splash Narration"
+      path: "events.shake_narration"
+      type: "bool"
+      description: "When he shakes himself off and the spray catches someone, send it to SkyrimNet as a narration from the nearest person who got wet, so they react to it. Off (the default): a quiet event that people nearby simply know about. If only you get wet it is always an event."
+      defaultValue: false
+      category: "Events"
+
+    - name: "Scent Narration"
+      path: "events.scent_narration"
+      type: "bool"
+      description: "When his nose catches something new (he sniffs the ground or the air, then growls at a threat or whines at an animal), send what he smells to SkyrimNet as a narration, so people react to it. Off (the default): a quiet event; you see the sniff and hear the growl or whine, and the people nearby simply know."
+      defaultValue: false
       category: "Events"
 
     - name: "Smell Range"
@@ -540,22 +668,14 @@ schema:
       defaultValue: true
       category: "Events"
 
-    # --- Combat --------------------------------------------------------------------------------------
-    - name: "Spare the Beaten"
-      path: "combat.spare_beaten"
+    - name: "Food Request Popup"
+      path: "events.food_popup"
       type: "bool"
-      description: "He lets go of an enemy who yields or goes down beaten (bleedout), instead of biting them to death. Telling him to 'leave it' or 'back off' mid-fight calls him off too."
+      description: "When he asks for food and your pack opens for him, a popup says so: that he's hungry and you can give him something, or close the window to say no."
       defaultValue: true
-      category: "Combat"
+      category: "Events"
 
-    - name: "Combat Awareness"
-      path: "combat.awareness"
-      type: "bool"
-      description: "While he or you are fighting, his prompt lists who is in the fight within about 3000 units and how they're doing, in plain words: hurt or winded, low on magic, who they're going for, how far off. It can shape what he does, such as who he picks to attack. Adds a few lines to his prompt during fights only."
-      defaultValue: true
-      category: "Combat"
-
-    # --- Progression ---------------------------------------------------------------------------------
+    # --- Progression ------------------------------------------------------------------------------------
     - name: "Enabled"
       path: "progression.enabled"
       type: "bool"
@@ -761,7 +881,7 @@ schema:
       max: 200
       category: "Progression"
 
-    # --- Prompt --------------------------------------------------------------------------------------
+    # --- Prompt -----------------------------------------------------------------------------------------
     - name: "Noticeable From"
       path: "tiers.noticeable"
       type: "float"
@@ -798,82 +918,82 @@ schema:
       max: 5
       category: "Prompt"
 
-    # --- Prompt text ---------------------------------------------------------------------------------
+    # --- Prompt Text ------------------------------------------------------------------------------------
     - name: "Hunger: noticeable"
       path: "text.hunger_noticeable"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is getting hungry; his nose follows any smell of food."
+      defaultValue: "{name} is getting hungry; his nose follows any smell of food, and a bite to eat would settle him."
       category: "Prompt Text"
 
     - name: "Hunger: strong"
       path: "text.hunger_strong"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is very hungry. His stomach growls, and his nose keeps turning toward any smell of meat or bread."
+      defaultValue: "{name} is very hungry. His stomach growls and his nose keeps turning toward any smell of meat or bread; only a proper meal will quiet it."
       category: "Prompt Text"
 
     - name: "Hunger: urgent"
       path: "text.hunger_urgent"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is starving. Food is all he can think about; he whines and searches every corner for something to eat."
+      defaultValue: "{name} is starving. Food is all he can think about; he whines and searches every corner, and anything to eat, given, found or caught, would do."
       category: "Prompt Text"
 
     - name: "Affection: noticeable"
       path: "text.affection_noticeable"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} wants some attention and keeps drifting close to {player}."
+      defaultValue: "{name} wants some attention and keeps drifting close to {player}; a scratch or a kind word would content him."
       category: "Prompt Text"
 
     - name: "Affection: strong"
       path: "text.affection_strong"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} badly wants affection. He presses against {player} and nudges for a scratch."
+      defaultValue: "{name} badly wants affection. He presses against {player} and nudges for a scratch; being petted is what he's after."
       category: "Prompt Text"
 
     - name: "Affection: urgent"
       path: "text.affection_urgent"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is starved for affection; he whines softly and won't leave {player}'s side, desperate to be touched."
+      defaultValue: "{name} is starved for affection; he whines softly and won't leave {player}'s side, and nothing but being touched and fussed over will settle him."
       category: "Prompt Text"
 
     - name: "Restlessness: noticeable"
       path: "text.restless_noticeable"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is restless; he paces and sniffs around."
+      defaultValue: "{name} is restless; he paces and sniffs around, wanting something to do."
       category: "Prompt Text"
 
     - name: "Restlessness: strong"
       path: "text.restless_strong"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is bursting with energy. He can't keep still, circling and bouncing, eager to run."
+      defaultValue: "{name} is bursting with energy. He can't keep still, circling and bouncing; a good run, a game or a chase would burn it off."
       category: "Prompt Text"
 
     - name: "Restlessness: urgent"
       path: "text.restless_urgent"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is wild with pent-up energy; he dashes about barking, desperate to run and play."
+      defaultValue: "{name} is wild with pent-up energy; he dashes about barking, and only running it off, in play or on a hunt, will calm him."
       category: "Prompt Text"
 
     - name: "Tiredness: noticeable"
       path: "text.tired_noticeable"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is getting sleepy; he yawns, and his steps are slower."
+      defaultValue: "{name} is getting sleepy; he yawns, and his steps are slower. A rest would do him good."
       category: "Prompt Text"
 
     - name: "Tiredness: strong"
       path: "text.tired_strong"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is very tired. His eyelids droop, and he keeps looking for a soft spot to lie down."
+      defaultValue: "{name} is very tired. His eyelids droop and he keeps looking for a soft spot to lie down; a nap would set him right."
       category: "Prompt Text"
 
     - name: "Tiredness: urgent"
@@ -887,7 +1007,7 @@ schema:
       path: "text.separation_noticeable"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} feels {player} is too far away and keeps checking which way {player} went."
+      defaultValue: "{name} feels {player} is too far away and keeps checking which way {player} went; being back at {player}'s side would settle him."
       category: "Prompt Text"
 
     - name: "Separation: strong"
@@ -901,10 +1021,10 @@ schema:
       path: "text.separation_urgent"
       type: "string"
       description: "Placeholders: {name} = the dog, {player} = you. Facts about his body, not instructions."
-      defaultValue: "{name} is frantic without {player}. He howls and searches everywhere, unable to settle."
+      defaultValue: "{name} is frantic without {player}. He howls and searches everywhere, and nothing will settle him until he finds {player}."
       category: "Prompt Text"
 
-    # --- Runes ---------------------------------------------------------------------------------------
+    # --- Runes ------------------------------------------------------------------------------------------
     - name: "Runes"
       path: "runes.enabled"
       type: "bool"
@@ -1011,32 +1131,3 @@ schema:
       min: 0.0
       max: 10.0
       category: "Runes"
-
-    # --- Debug ---------------------------------------------------------------------------------------
-    - name: "Log Barks"
-      path: "debug.log_barks"
-      type: "bool"
-      description: "Write each idle he starts and each bark or sound animation event to CanineDrives.log, to trace where a bark came from."
-      defaultValue: true
-      category: "Debug"
-
-    - name: "Log Combat"
-      path: "debug.log_combat"
-      type: "bool"
-      description: "Write his fights to CanineDrives.log: the hits he takes (one line per attacker and weapon or spell each second), each attack he swings, and his combat state once a second."
-      defaultValue: false
-      category: "Debug"
-
-    - name: "Log Drives"
-      path: "debug.log_changes"
-      type: "bool"
-      description: "Write the drives to CanineDrives.log (next to skse64.log) every game hour."
-      defaultValue: false
-      category: "Debug"
-
-    - name: "Set Drives"
-      path: "debug.set"
-      type: "string"
-      description: "For testing: e.g. hunger=80, tired=90 (or all=50). Applied once each time you change this text while playing. graph <label> (e.g. graph lying) writes his animation state to the log instead. bark makes him bark now; bark sound plays only the husky bark sound. sleep makes him nap now (the style picked as usual); sleep relax, sleep guarded or sleep cold forces that sleep style for this nap. playbow makes him play bow now; wiggle does the happy wiggle; rollover has him roll right over; tilt does the curious head tilt; sniffground has him nose the ground; sniffair has him sample the air; sneeze makes him sneeze; happybark, angrybark, growl, pout or sadwhine has him voice that; sneeze sound, sniff sound, big sniff sound, bark sound, angry bark sound, growl sound, whine sound, eat sound, frost step sound, frost howl sound or perseverance sound plays only that sound; pitch 1.2 plays his voice at that pitch (pitch off: his level's again); pose relax, pose guarded or pose cold has him lie in that pose, awake."
-      defaultValue: ""
-      category: "Debug"

@@ -15,6 +15,8 @@ namespace Bridge
 	bool HasConfig();
 
 	std::string ConfigValue(const std::string& a_path, const std::string& a_default);
+	// The plugin's whole settings object as SkyrimNet has it (JSON), "{}" when absent.
+	std::string ConfigJson();
 
 	// Registers the canine_* decorators. Returns how many were registered.
 	int RegisterDecorators();
@@ -49,6 +51,10 @@ namespace Bridge
 		const std::string& a_emotion, const std::string& a_location, const std::string& a_tagsJson);
 
 	bool IsBusy(RE::FormID a_actor);  // SkyrimNet's own busy flag (an action running, a scene)
+
+	// Every named place SkyrimNet knows (the content library's and the ones mods send), as its JSON array of
+	// {id, key, name, source, space, ownerLocation, x, y, z, radius}. Empty before API v13.
+	std::string ListPlaces();
 
 	// Posts a persistent event (a quiet fact people nearby perceive; it doesn't force a reply), or with a_narrate a
 	// direct narration, which SkyrimNet answers: the originator reacts, to the target when there is one.

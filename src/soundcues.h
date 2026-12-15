@@ -16,6 +16,14 @@
 //   CanineDrivesGrowl     CanineDrivesGrowlSD     00081E  growl1-3 (1.45 s), 1 dB, the vanilla growl's model
 //   CanineDrivesWhine     CanineDrivesWhineSD     00081F  whine_pout + whine_sad (2.5 s), 2 dB
 //   (actions only)        CanineDrivesWhinePoutSD 000820  whine_pout;  CanineDrivesWhineSadSD 000821  whine_sad
+//   CanineDrivesShakeWet  CanineDrivesShakeWetSD  000826  shake_wet (1.17 s, ElevenLabs under a subscription), on the wet
+//                         shake clip only (the dry one plays vanilla's shake sound)
+//   CanineDrivesStinkRoll  CanineDrivesStinkRollSD  000828  stink_roll (ElevenLabs, subscription): the stink roll's bed
+//   CanineDrivesThump      CanineDrivesThumpSD      000829  thump (ElevenLabs): his landing on his side
+//   CanineDrivesHappyWhine CanineDrivesHappyWhineSD 00082A  happy_whine1-4 (ElevenLabs): the stink roll's wriggles
+//   CanineDrivesSing1      CanineDrivesSing1SD      00082B  sing1 (ElevenLabs): the howl to song 1, on the sing1 clip
+//   CanineDrivesSing2      CanineDrivesSing2SD      00082C  sing2 (ElevenLabs): the howl to song 2, on the sing2 clip
+//   CanineDrivesWhineDowned CanineDrivesWhineDownedSD 000831  downed_whine (10 s, ElevenLabs): the downed collapse
 // The vocal markers come from DogAnimKit voice_markers.py (vanilla per-breed events rewritten, for him only).
 // For the sneeze, if the event hasn't come 0.8 s after the clip started, it plays on that timer and says so in the log.
 namespace Canine::SoundCues
@@ -34,7 +42,15 @@ namespace Canine::SoundCues
 		kEat,       // chewing (CanineDrivesEatSD 000822)
 		kFrostStep, // the soul gifts, at the moment each starts: Frost Step 000823, Frost Howl 000824, Perseverance 000825
 		kFrostHowl,
-		kPerseverance
+		kPerseverance,
+		kShakeWet,  // the wet shake (CanineDrivesShakeWetSD 000826)
+		kStinkRoll, // the stink roll: fur and body on the ground, from the cheek rub to the second wriggle (000828)
+		kThump,     // a soft body thump: him landing on his side (000829)
+		kHappyWhine, // a happy whine, four takes (00082A); his voice pitch by the whine share
+		kSing1,      // his song 1 (00082B, 23 s), started by the sing1 clip's marker; never pitched (it would drift off the clip)
+		kSing2,      // his song 2 (00082C, 27.5 s), the same for sing2
+		kSleep,      // soft sleep breathing, three 30 s takes (00082D); see SleepBreathing
+		kWhineDowned // the pained whine as he collapses into bleedout (000831, 10 s, ElevenLabs); whine pitch share
 	};
 
 	// Game thread, once per tick: keeps the listener on his graph (rebuilt when his 3D reloads), runs the sneeze timer.
@@ -50,4 +66,6 @@ namespace Canine::SoundCues
 	// Game thread: chewing while he eats: the eat sound now and again as each one ends, for a_for. It stops early once he
 	// isn't lying down any more (checked from 2.5 s in, after the lie-down), or when another meal starts.
 	void Chew(RE::Actor* a_dog, std::chrono::milliseconds a_for);
+	// Game thread: soft breathing / snoring while he sleeps (on: one take after another, faded in; off: faded out).
+	void SleepBreathing(RE::Actor* a_dog, bool a_on);
 }

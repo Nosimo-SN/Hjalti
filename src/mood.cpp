@@ -123,8 +123,13 @@ namespace Canine::Mood
 			Write(a_dog, g_sleepCode);
 			return;
 		}
-		// Rolling over: no head tracking, or his head turns toward someone while he's upside down.
-		HeadTracking(a_dog, !(g_bowCode == kRolloverCode && Clock::now() < g_bowUntil));
+		// Rolling over, shaking, sneezing or sniffing: no head tracking, or it turns his head toward someone mid-move.
+		// (2026-11-23: the sneeze and both sniffs are head and neck moves; with tracking on, his head stayed on whoever
+		// he was watching and the clip seemed not to play at all.)
+		const bool moveOwnsHead = g_bowCode == kRolloverCode || g_bowCode == kShakeDryCode || g_bowCode == kShakeWetCode ||
+		                          g_bowCode == kStinkRollCode || g_bowCode == kSing1Code || g_bowCode == kSing2Code ||
+		                          g_bowCode == kSneezeCode || g_bowCode == kAirSniffCode || g_bowCode == kGroundSniffCode;
+		HeadTracking(a_dog, !(moveOwnsHead && Clock::now() < g_bowUntil));
 		if (g_poseCode) {
 			if (!Actions::PoseOn() && !Actions::IsLying(a_dog)) {
 				g_poseCode = 0;
@@ -170,6 +175,11 @@ namespace Canine::Mood
 			if (g_sleeping || g_poseCode || !a_dog) {
 				return false;
 			}
+			// A clip still playing under another code isn't cut off by a new one (2026-11-20: a 30 s song, a roll).
+			if (g_bowCode != a_code && Clock::now() < g_bowUntil) {
+				logs::info("Animation mood: code {} refused, {} still playing", a_code, g_bowCode);
+				return false;
+			}
 			g_bowCode = a_code;
 			g_bowUntil = Clock::now() + a_for;
 			Write(a_dog, a_code);
@@ -190,6 +200,21 @@ namespace Canine::Mood
 	bool Rollover(RE::Actor* a_dog, std::chrono::milliseconds a_for)
 	{
 		return HoldClipCode(a_dog, kRolloverCode, a_for);
+	}
+
+	bool StinkRoll(RE::Actor* a_dog, std::chrono::milliseconds a_for)
+	{
+		return HoldClipCode(a_dog, kStinkRollCode, a_for);
+	}
+
+	bool Sing(RE::Actor* a_dog, int a_song, std::chrono::milliseconds a_for)
+	{
+		return HoldClipCode(a_dog, a_song == 2 ? kSing2Code : kSing1Code, a_for);
+	}
+
+	bool Shake(RE::Actor* a_dog, bool a_wet, std::chrono::milliseconds a_for)
+	{
+		return HoldClipCode(a_dog, a_wet ? kShakeWetCode : kShakeDryCode, a_for);
 	}
 
 	bool CuriousTilt(RE::Actor* a_dog, std::chrono::milliseconds a_for)

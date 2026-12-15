@@ -19,6 +19,8 @@ namespace Canine::Mood
 	//   47 while he sniffs the air (standing): the same, swapped for the air sniff.
 	//   48 while he sneezes (standing): the same, swapped for the sneeze.
 	//   49 while he barks angrily (standing or sitting): the talk barks swapped for angry-bark copies.
+	//   51 / 52 while he shakes himself off, dry / wet (standing): the warning idle, its clip swapped for the shake; head
+	//   tracking off for it.
 	//   50 while he rolls over (standing to standing): the warning idle again, its clip swapped for the rollover; head
 	//   tracking off for it, so his head doesn't turn toward someone while he's upside down.
 	//   40 while he play bows: the vanilla warning idle plays, and OAR swaps its clip (AggroWarning2) for the bow.
@@ -35,6 +37,11 @@ namespace Canine::Mood
 	inline constexpr int  kSneezeCode = 48;       // a sneeze: the same carrier
 	inline constexpr int  kAngryBarkCode = 49;    // an angry bark: the talk-bark clips, swapped for angry-bark copies
 	inline constexpr int  kRolloverCode = 50;     // a full rollover: the warning idle, its clip swapped for the roll
+	inline constexpr int  kShakeDryCode = 51;     // a shake, dry (vanilla's shake sound): the warning idle again
+	inline constexpr int  kShakeWetCode = 52;     // a shake, wet (his own wet shake sound): the same
+	inline constexpr int  kStinkRollCode = 53;    // rolling in something foul: the warning idle, its clip swapped; head tracking off
+	inline constexpr int  kSing1Code = 54;        // singing to song 1 (sit, howl, stand; 27 s): the warning idle, swapped
+	inline constexpr int  kSing2Code = 55;        // singing to song 2 (30 s): the same
 
 	// Game thread, once per tick.
 	void Update(RE::Actor* a_dog, const Settings& a_settings);
@@ -54,6 +61,12 @@ namespace Canine::Mood
 	bool Wiggle(RE::Actor* a_dog, std::chrono::milliseconds a_for);
 	// The same for the rollover (code 50); head tracking is off while it's held.
 	bool Rollover(RE::Actor* a_dog, std::chrono::milliseconds a_for);
+	// The same for the stink roll (code 53); head tracking is off while it's held.
+	bool StinkRoll(RE::Actor* a_dog, std::chrono::milliseconds a_for);
+	// The same for singing (code 54 song 1, 55 song 2); head tracking is off while it's held.
+	bool Sing(RE::Actor* a_dog, int a_song, std::chrono::milliseconds a_for);
+	// The same for the shake (code 51 dry, 52 wet); head tracking is off while it's held.
+	bool Shake(RE::Actor* a_dog, bool a_wet, std::chrono::milliseconds a_for);
 	// The same for the curious head tilt (code 45).
 	bool CuriousTilt(RE::Actor* a_dog, std::chrono::milliseconds a_for);
 	// The same for the ground sniff (code 46).

@@ -3,6 +3,8 @@
 #include "watchdog.h"
 
 #include "actions.h"
+#include "runoff.h"
+#include "errand.h"
 
 #include <chrono>
 #include <format>
@@ -256,7 +258,7 @@ namespace Canine::Watchdog
 
 			// Should he be moving? Play/Sniff/Fish running him, or the player walked off and left him behind.
 			const float distance = a_pos.GetDistance(a_player->GetPosition());
-			const bool  intentional = Actions::NapOn() || Actions::PoseOn() || Actions::Downed() || a_dog->IsInCombat() ||
+			const bool  intentional = RunOff::Active() || Errand::Active() || Actions::NapOn() || Actions::PoseOn() || Actions::RoamHoldsStill() || Actions::Downed() || a_dog->IsInCombat() ||
 				a_dog->IsDead() || a_player->IsInCombat();
 			// Left behind counts only when he's frozen, not waiting: his graph is locked animation-driven (an idle
 			// can't keep him that long that far from the player), or the player has walked off while his graph says
@@ -303,6 +305,170 @@ namespace Canine::Watchdog
 				g_stillSince = a_now - kStepMoveTo;  // ...but keep the step, so a further freeze reports itself
 				Snapshot(a_dog, a_player, "moved to the player");
 			}
+		}
+
+		// --- The door nudge (2026-12-07) ---
+		// He stops at closed interior swing doors that other NPCs walk through (Skystone Castle; his race may open
+		// doors, the doors are plain and the navmesh is fine). Whatever keeps the engine's own door step from
+		// running for him, this does it for him: when he wants to go somewhere, has stopped, and a closed door he
+		// could open is right in front of him, the door is activated with him as the one opening it.
+		constexpr auto  kDoorCheck = 1s;         // how often it looks
+		constexpr auto  kDoorStill = 2s;         // stopped this long before a door is tried
+		constexpr auto  kDoorCooldown = 8s;      // the same door isn't tried again sooner
+		constexpr float kDoorReach = 200.0f;     // a door this close to him
+		constexpr float kDoorStall = 120.0f;     // no further than this from where he stopped: he runs on the spot against a
+		                                         // closed door and slides about (2026-12-07), so 25 units was too strict
+		constexpr float kDoorFollowGap = 250.0f; // following: the player is at least this far, or out of sight
+
+		Clock::time_point                g_doorCheckAt{};
+		std::optional<RE::NiPoint3>      g_doorStillAt;
+		std::optional<Clock::time_point> g_doorStillSince;
+		RE::FormID                       g_doorLast = 0;
+		Clock::time_point                g_doorLastAt{};
+		bool                             g_doorReported = false;  // this stall's "no door" line is in the log
+
+		void ResetDoors()
+		{
+			g_doorStillAt.reset();
+			g_doorStillSince.reset();
+			g_doorReported = false;
+		}
+
+		// Somewhere to go: a run-off trip, a roam on the move, or following a player who is away or out of sight.
+		const char* WantsToGo(RE::Actor* a_dog, RE::PlayerCharacter* a_player)
+		{
+			if (PackageHoldsHimStill(a_dog)) {
+				return nullptr;
+			}
+			if (RunOff::Active()) {
+				return "on his run-off";
+			}
+			if (Errand::Active()) {
+				return "on an errand";
+			}
+			if (Actions::Roaming()) {
+				return Actions::RoamHoldsStill() ? nullptr : "roaming";
+			}
+			if (Actions::IsFollowing(a_dog) && SameSpace(a_dog, a_player)) {
+				if (a_dog->GetPosition().GetDistance(a_player->GetPosition()) > kDoorFollowGap) {
+					return "following";
+				}
+				bool unused = false;
+				if (!a_player->HasLineOfSight(a_dog, unused)) {
+					return "following, out of sight";
+				}
+			}
+			return nullptr;
+		}
+
+		// A door he may open: closed, enabled, unlocked, not a load door, not one meant to be left alone.
+		// a_seen: every door in reach and why it was passed over, for the log.
+		RE::TESObjectREFR* DoorInFront(RE::Actor* a_dog, const RE::NiPoint3& a_pos, std::string& a_seen)
+		{
+			const auto tes = RE::TES::GetSingleton();
+			if (!tes) {
+				return nullptr;
+			}
+			const float        heading = a_dog->GetAngleZ();
+			const RE::NiPoint3 forward{ std::sin(heading), std::cos(heading), 0.0f };
+			RE::TESObjectREFR* best = nullptr;
+			float              bestDistance = kDoorReach;
+			tes->ForEachReferenceInRange(a_dog, kDoorReach, [&](RE::TESObjectREFR* a_ref) {
+				using Result = RE::BSContainer::ForEachResult;
+				const auto base = a_ref ? a_ref->GetBaseObject() : nullptr;
+				const auto door = base ? base->As<RE::TESObjectDOOR>() : nullptr;
+				if (!door) {
+					return Result::kContinue;
+				}
+				const auto skip = [&](const char* a_reason) {
+					a_seen += std::format("{}{:08X} '{}' {:.0f} units: {}", a_seen.empty() ? "" : "; ", a_ref->GetFormID(), door->GetName(),
+						a_ref->GetPosition().GetDistance(a_pos), a_reason);
+					return Result::kContinue;
+				};
+				if (a_ref->IsDisabled() || a_ref->IsDeleted() || !a_ref->Is3DLoaded()) {
+					return skip("disabled or not loaded");
+				}
+				using Flag = RE::TESObjectDOOR::Flag;
+				if (door->flags.any(Flag::kAutomatic, Flag::kHidden, Flag::kMinimalUse)) {
+					return skip("automatic, hidden or minimal-use");
+				}
+				if (a_ref->extraList.HasType(RE::ExtraDataType::kTeleport)) {
+					return skip("a load door");
+				}
+				if (a_ref->IsLocked()) {
+					return skip("locked");
+				}
+				if (const auto state = RE::BGSOpenCloseForm::GetOpenState(a_ref); state != RE::BGSOpenCloseForm::OPEN_STATE::kClosed) {
+					return skip(state == RE::BGSOpenCloseForm::OPEN_STATE::kOpen ? "open already" : state == RE::BGSOpenCloseForm::OPEN_STATE::kNone ? "no open state" : "swinging");
+				}
+				RE::NiPoint3 to = a_ref->GetPosition() - a_pos;
+				if (std::abs(to.z) > 120.0f) {
+					return skip("another floor");
+				}
+				to.z = 0.0f;
+				const float distance = to.Length();
+				// In front of him or beside him: he stops facing the doorway, the door's own origin sits at its hinge.
+				if (distance > 1.0f && (to.x * forward.x + to.y * forward.y) / distance < -0.25f) {
+					return skip("behind him");
+				}
+				if (distance < bestDistance) {
+					bestDistance = distance;
+					best = a_ref;
+				}
+				return Result::kContinue;
+			});
+			return best;
+		}
+
+		void UpdateDoors(RE::Actor* a_dog, RE::PlayerCharacter* a_player, const RE::NiPoint3& a_pos, Clock::time_point a_now)
+		{
+			if (a_now < g_doorCheckAt) {
+				return;
+			}
+			g_doorCheckAt = a_now + kDoorCheck;
+			if (a_dog->IsDead() || !a_dog->IsAIEnabled() || a_dog->IsInCombat() || Actions::NapOn() || Actions::PoseOn() || Actions::Downed() ||
+				AnimLocked(a_dog)) {
+				ResetDoors();
+				return;
+			}
+			const char* why = WantsToGo(a_dog, a_player);
+			if (!why) {
+				ResetDoors();
+				return;
+			}
+			if (!g_doorStillAt || a_pos.GetDistance(*g_doorStillAt) > kDoorStall) {
+				g_doorStillAt = a_pos;
+				g_doorStillSince = a_now;
+				g_doorReported = false;
+				return;
+			}
+			if (a_now - *g_doorStillSince < kDoorStill) {
+				return;
+			}
+			std::string seen;
+			const auto  door = DoorInFront(a_dog, a_pos, seen);
+			if (!door) {
+				if (!g_doorReported) {  // once per stall: what kept the nudge from acting
+					g_doorReported = true;
+					logs::info("Doors: he has gone nowhere for {:.0f} s ({}) at ({:.0f}, {:.0f}, {:.0f}), no door to open within {:.0f} units{}",
+						std::chrono::duration<double>(a_now - *g_doorStillSince).count(), why, a_pos.x, a_pos.y, a_pos.z, kDoorReach,
+						seen.empty() ? "" : " | passed over: " + seen);
+				}
+				return;
+			}
+			if (door->GetFormID() == g_doorLast && a_now - g_doorLastAt < kDoorCooldown) {
+				return;
+			}
+			g_doorLast = door->GetFormID();
+			g_doorLastAt = a_now;
+			const auto base = door->GetBaseObject();
+			const char* name = base ? base->GetName() : "";
+			const bool  done = door->ActivateRef(a_dog, 0, nullptr, 1, false);
+			logs::info("Doors: he stood {:.0f} s at a closed door ({}); opened door {:08X} '{}' {:.0f} units away for him{}",
+				std::chrono::duration<double>(a_now - *g_doorStillSince).count(), why, door->GetFormID(), name ? name : "",
+				door->GetPosition().GetDistance(a_pos), done ? "" : " - the activation was refused");
+			a_dog->EvaluatePackage(false, true);  // so his path is rebuilt through the open door
+			ResetDoors();
 		}
 	}
 
@@ -436,6 +602,8 @@ namespace Canine::Watchdog
 			g_lastAnomaly = std::move(odd);
 		}
 
+		UpdateDoors(a_dog, a_player, pos, now);
+
 		if (SameSpace(a_dog, a_player)) {
 			UpdateStuck(a_dog, a_player, pos, now);
 		} else {
@@ -458,5 +626,7 @@ namespace Canine::Watchdog
 		g_lockedLast = false;
 		g_jumped = false;
 		g_lastAnomaly.clear();
+		ResetDoors();
+		g_doorLast = 0;
 	}
 }

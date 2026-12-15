@@ -30,6 +30,7 @@ namespace Canine::Sleep
 			"LocTypeWerewolfLair", "LocTypeJail", "LocTypeCemetery", "LocTypeShip" };
 
 		std::optional<Style> g_forced;
+		bool                 g_lastForced = false;  // the current (latest) nap's style came from debug.set
 
 		// SeverActions: SeverActionsNative.Survival_GetColdLevel(him), asked every kSeverPoll, answer kept here.
 		std::atomic_int  g_severCold{ -1 };  // -1: not known (SeverActions absent, or no answer yet)
@@ -103,8 +104,14 @@ namespace Canine::Sleep
 		g_forced = a_style;
 	}
 
+	bool LastForced()
+	{
+		return g_lastForced;
+	}
+
 	Style Choose(RE::Actor* a_dog, std::string& a_why)
 	{
+		g_lastForced = g_forced.has_value();
 		if (g_forced) {
 			const auto style = *g_forced;
 			g_forced.reset();
@@ -175,6 +182,7 @@ namespace Canine::Sleep
 	void ResetSession()
 	{
 		g_forced.reset();
+		g_lastForced = false;
 		g_severCold = -1;
 		g_severAsked = false;
 		g_nextSeverPoll = {};

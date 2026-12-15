@@ -17,6 +17,9 @@ namespace Canine::Inputs
 
 	// Game thread: the petting hotkey was pressed.
 	void PetByHotkey(RE::Actor* a_dog, std::string_view a_dogName, std::string_view a_player, const Settings& a_settings);
+	// Game thread: the player picked the "Who's a good boy?" dialogue line. The hotkey's pet (kneel, he sits, a happy
+	// bark), as soon as the dialogue menu has closed.
+	void PetByDialogue(RE::Actor* a_dog);
 
 	// Game thread: the player offered him food in words. Moves the best matching food from the player's pack to his
 	// inventory (he then eats it like any meal). False when there was nothing to give or it was on its way already.

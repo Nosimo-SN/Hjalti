@@ -19,7 +19,8 @@ namespace Canine::Training
 			std::string_view key;
 			std::string_view when;  // "when he ..." (no player name; that goes in the sentence)
 		};
-		constexpr std::array<Lesson, 11> kLessons{ {
+		// New lessons go on the end: the co-save stores the tallies in this order (an older save just has fewer).
+		constexpr std::array<Lesson, 14> kLessons{ {
 			{ "play", "he races about in his mad, happy runs" },
 			{ "sniff", "he goes nosing at other people" },
 			{ "beg", "he begs for food" },
@@ -31,6 +32,9 @@ namespace Canine::Training
 			{ "scavenge", "he snaps up food he finds lying about" },
 			{ "steal", "he helps himself to other people's food" },
 			{ "hunt", "he runs down game and kills it" },
+			{ "stinkroll", "he rolls in something foul" },
+			{ "shake_on", "he goes up to someone and shakes the water from his coat all over them" },
+			{ "fetch", "he chases down the sphere you threw and brings it back" },
 		} };
 
 		struct Tally
