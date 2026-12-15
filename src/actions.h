@@ -37,6 +37,9 @@ namespace Canine::Actions
 	bool              FoodInReach();  // food lying loose near him (scanned every few seconds), for the behavior loop
 	bool              FishInReach();  // fish swimming close by he could catch, fishing cooldown passed (scanned too)
 	bool              PreyInReach();  // game he could take on, hunt cooldown passed (scanned too)
+	// Game thread: the player told him to eat (a_line). When they mean a carcass lying near him (the animal is named, or
+	// it's his fresh kill), he goes to it as soon as he's free. True then: nothing should come from the player's pack.
+	bool              EatCarcassFor(RE::Actor* a_dog, std::string_view a_line);
 	bool              CarcassInReach();  // a body near him he'd eat from (scanned too)
 	std::string       ForageFact();  // any thread: game or a carcass that has just caught his nose, or ""
 	// Any thread: this person is standing right beside him, free to pet him, and the cooldown has passed.

@@ -447,6 +447,14 @@ namespace Canine::Inputs
 		}).detach();
 	}
 
+	bool NamesPackFood(std::string_view a_line)
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto food = player ? PickFood(player, a_line) : nullptr;
+		const std::string_view name = food ? food->GetName() : "";
+		return !name.empty() && Contains(a_line, name);
+	}
+
 	bool FeedFromPlayer(RE::Actor* a_dog, std::string_view a_line)
 	{
 		const auto player = RE::PlayerCharacter::GetSingleton();

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.26.41 (pre-release, 2026-12-14)
+
+Updating from 0.26.36: replace the old mod folder. Only the DLL and version numbers changed.
+
+### Fixed
+
+- He hunts when told to. Hunt was only offered while he was hungry or restless enough, no hunt had happened in the last
+  10 minutes, and the game was much closer than his nose reaches, so at any other time he acted the part and went
+  nowhere. An order now goes after anything he can smell, and if there is nothing he casts about and gives up.
+- Name an animal and he goes for that kind, even when something else is nearer. Elk and deer count as the same.
+- He eats what he catches. An attack order on the same kind of animal no longer pulls him off his kill, and he goes back
+  to it if a fight interrupts him.
+- He fishes and eats from a carcass when told to, hungry or not. The short wait between fishing tries stays.
+- "Eat the rabbit" with a dead rabbit beside him sends him to it, instead of handing him food from your pack.
+
+### Known issues
+
+- Orders to hunt, fish or eat are recognised by English words only. In other languages he still does these when he's
+  hungry or restless enough.
+- He may take a salmon hanging on a rack when told to fish.
+- Not yet confirmed in game: "eat the rabbit" sending him to the carcass.
+- The known issues under 0.26.36 still apply.
+
 ## 0.26.36 (pre-release, 2026-12-14)
 
 Updating from 0.26.7: replace the old mod folder, don't merge into it. Three prompt files were renamed, and leftovers

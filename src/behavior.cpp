@@ -40,6 +40,60 @@ namespace Canine::Behavior
 		std::atomic<Clock::rep> g_lastLine{ 0 };     // anyone's
 		std::atomic<Clock::rep> g_lastDogLine{ 0 };  // his
 
+		struct Told
+		{
+			std::string       line;
+			Clock::time_point at{};
+		};
+		std::mutex          g_toldLock;
+		std::array<Told, 3> g_told;  // by Order
+
+		// Lower case, letters only, one space around every word. An apostrophe is dropped ("don't" is "dont").
+		std::string Plain(std::string_view a_text)
+		{
+			std::string out = " ";
+			for (const char c : a_text) {
+				const auto u = static_cast<unsigned char>(c);
+				if (std::isalpha(u)) {
+					out += static_cast<char>(std::tolower(u));
+				} else if (c != '\'' && out.back() != ' ') {
+					out += ' ';
+				}
+			}
+			if (out.back() != ' ') {
+				out += ' ';
+			}
+			return out;
+		}
+
+		// Each entry starts at a word; one without a closing space also matches longer forms ("hunt", "hunting").
+		bool Says(const std::string& a_plain, std::initializer_list<std::string_view> a_any)
+		{
+			return std::ranges::any_of(a_any, [&](std::string_view a_word) { return a_plain.find(a_word) != std::string::npos; });
+		}
+
+		// Any thread: keeps the line if it sounds like an order.
+		void NoteOrder(std::string_view a_text)
+		{
+			const auto line = Plain(a_text);
+			const bool no = Says(line, { " dont ", " do not ", " stop ", " no ", " leave it ", " leave that ", " leave him ", " leave them ", " not now " });
+			const bool hunt = Says(line, { " hunt", " chase", " catch", " kill", " track", " prey ", " pounce", " sic ", " fetch us ", " go on ", " go get ",
+				" get it ", " get him ", " get her ", " get them ", " get that ", " go for it ", " after it ", " after him ", " after them ", " after that ",
+				" bring it down ", " bring down ", " elk ", " elks ", " deer ", " stag ", " doe ", " rabbit", " hare ", " hares ", " bunny ", " fox", " goat",
+				" crab", " mudcrab", " skeever", " wolf ", " wolves ", " bear ", " sabre " });
+			const bool fish = Says(line, { " fish", " salmon ", " trout ", " catch", " go on ", " go get ", " get it ", " get one ", " get them " });
+			const bool eat = Says(line, { " eat ", " eating ", " dig in ", " tuck in ", " carcass ", " meal ", " feast ", " your kill ", " your catch ",
+				" all yours ", " its yours ", " help yourself ", " go on ", " hungry " });
+			const auto now = Clock::now();
+			std::scoped_lock lock(g_toldLock);
+			const std::array<bool, 3> said{ hunt, fish, eat };
+			for (std::size_t i = 0; i < said.size(); ++i) {
+				if (said[i]) {
+					g_told[i] = no ? Told{} : Told{ line, now };
+				}
+			}
+		}
+
 		// Game thread only.
 		std::string                      g_lastBehavior;
 		std::optional<Clock::time_point> g_lastBehaviorAt;
@@ -220,7 +274,11 @@ namespace Canine::Behavior
 						if (session != Bridge::Session()) {
 							return;  // loaded another save meanwhile
 						}
-						if (const auto actor = RE::TESForm::LookupByID<RE::Actor>(dog); actor && Inputs::FeedFromPlayer(actor, line)) {
+						const auto actor = RE::TESForm::LookupByID<RE::Actor>(dog);
+						if (actor && Actions::EatCarcassFor(actor, line)) {
+							return;  // they meant the dead animal lying there, not something from the pack
+						}
+						if (actor && Inputs::FeedFromPlayer(actor, line)) {
 							Actions::Wake("fed");
 						}
 					});
@@ -303,6 +361,7 @@ namespace Canine::Behavior
 		{
 			g_lastLine = Now();
 			if (a_speaker == kPlayer) {
+				NoteOrder(a_text);
 				SKSE::GetTaskInterface()->AddTask([type = std::string(a_type), a_lineTarget, line = std::string(a_text)] { Listen(type, a_lineTarget, line); });
 				return;
 			}
@@ -555,5 +614,19 @@ namespace Canine::Behavior
 		g_lastFelt.reset();
 		g_asking = false;
 		g_hearing = false;
+		std::scoped_lock lock(g_toldLock);
+		g_told = {};
+	}
+
+	std::string OrderLine(Order a_order, std::chrono::seconds a_window)
+	{
+		std::scoped_lock lock(g_toldLock);
+		const auto&      told = g_told[static_cast<std::size_t>(a_order)];
+		return !told.line.empty() && Clock::now() - told.at <= a_window ? told.line : std::string{};
+	}
+
+	bool Ordered(Order a_order, std::chrono::seconds a_window)
+	{
+		return !OrderLine(a_order, a_window).empty();
 	}
 }

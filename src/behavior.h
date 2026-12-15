@@ -13,4 +13,12 @@ namespace Canine::Behavior
 	void SetTarget(RE::FormID a_ref);
 	void SetInGame(bool a_inGame);
 	void ResetSession();
+
+	// What the player may have told him to do, read from the words of their line. Any line at all used to count, and "What
+	// are you sniffing buddy?" sent him off on a hunt he was neither hungry nor restless enough for (2026-12-14).
+	enum class Order { kHunt, kFish, kEat };
+	// Any thread: the player's line that sounded like this order, if it came within this long; else "". In lower case,
+	// letters only, one space around every word (" go hunt the elk ").
+	std::string OrderLine(Order a_order, std::chrono::seconds a_window);
+	bool        Ordered(Order a_order, std::chrono::seconds a_window);
 }

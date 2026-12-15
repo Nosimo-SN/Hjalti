@@ -312,12 +312,13 @@ namespace Bridge
 		// furniture actions offer people.
 		constexpr int  kPriority = 100;
 		if (!PublicRegisterCPPSubCategory(kCategory,
-				"A dog's own body and needs: eating (asking, scavenging, fishing, eating from a carcass), napping, seeking a "
+				"A dog's own body and needs: eating (asking, scavenging, fishing), napping, seeking a "
 				"scratch, running off energy in play, sniffing someone over, howling along with a bard, shaking water or snow "
 				"from his coat, rolling for fun or in something dead, his barks, whines and growls, and body-language poses that "
-				"show his mood. Going after an animal or a scent, on his own or because he is told to, is his own doing and "
-				"belongs here or in Hunt, not in Travel, even when he trots or creeps off to do it. A dog lies down where he is; "
-				"he does not use beds, chairs or other furniture.",
+				"show his mood. Hunting or chasing an animal, on his own or because he is told to, is the separate action Hunt: "
+				"not this category, and not Travel, even when he trots or creeps off to do it. Eating a dead animal is the "
+				"separate action EatCarcass. A dog lies down where he is; he "
+				"does not use beds, chairs or other furniture.",
 				// While he's away on a run-off his actions stay hidden: a nap or a roam would stop him in his tracks.
 				[](RE::Actor* a_actor) { return Canine::Actions::IsDog(a_actor) && !Canine::RunOff::Active() && !Canine::Errand::Active(); }, kTriggers, kPriority, "{}", kCategory, "", "")) {
 			logs::warn("Action category {} was not registered", kCategory);

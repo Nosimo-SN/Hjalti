@@ -1,4 +1,4 @@
-Hjalti + Canine Drives 0.26.36 - PRE-RELEASE
+Hjalti + Canine Drives 0.26.41 - PRE-RELEASE
 =============================================
 
 An early public build: expect rough edges, and keep your saves backed up. Install it as one

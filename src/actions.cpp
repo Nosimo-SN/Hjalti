@@ -5,6 +5,7 @@
 #include "CanineDrivesAPI.h"
 
 #include "ball.h"
+#include "behavior.h"
 #include "bridge.h"
 #include "combat.h"
 #include "dreams.h"
@@ -314,6 +315,7 @@ namespace Canine::Actions
 			bool              eating = false;       // Carcass: past the sniff, tearing into it
 			bool              kill = false;         // Carcass: he ran this one down himself
 			bool              pounced = false;      // Hunt: past the stalking, the fight is on
+			float             leash = 0.0f;         // Hunt: how far from the player he'll go after it
 			std::optional<Clock::time_point> castUntil;  // Hunt: no way through, he's casting about for the trail until then
 			Clock::time_point castNext;
 			bool              castRight = false;
@@ -1979,6 +1981,11 @@ namespace Canine::Actions
 
 		constexpr float kPreyRange = 3000.0f;
 		constexpr float kPreyRise = 400.0f;
+		// Told to hunt, he goes for whatever his nose can reach (Smell Range, and at least this), up and down hills too.
+		constexpr float kOrderPreyRange = 5000.0f;
+		constexpr float kOrderPreyRise = 2000.0f;
+		constexpr float kHuntLeashSlack = 3000.0f;   // the prey may run this much farther from the player than it was
+		constexpr float kHuntPace = 200.0f;          // units a second: the extra time a far-off hunt gets
 		constexpr auto  kHuntFor = 45s;              // then he has lost it
 		constexpr auto  kHuntOrder = 60s;            // the order behind it outlasts that, so the hunt is what ends it
 		// He tracks it by scent with no fight on, so his companions don't take it for one and blast it. The fight starts
@@ -1995,6 +2002,8 @@ namespace Canine::Actions
 		constexpr float kCastSwing = 350.0f;
 		constexpr auto  kHuntNoHeadway = 15s;        // after the pounce: no closer in this long, and it has got away
 		constexpr float kHuntTooFar = 6000.0f;       // from the player
+		constexpr auto  kOrderWindow = 30s;  // an action picked this soon after the player spoke may be an order
+		constexpr auto  kOrderCarriedOut = 45s;  // and it is carried out this soon after (his reply and the sniff come between)
 		constexpr int   kHuntHungry = 50;
 		constexpr float kCarcassRange = 1500.0f;
 		constexpr float kCarcassReached = 200.0f;
@@ -2021,6 +2030,15 @@ namespace Canine::Actions
 		std::atomic_bool        g_carcassNear{ false };
 		std::atomic<Clock::rep> g_lastHunt{ 0 };
 		Clock::time_point       g_nextHuntScan{};
+		// His own kill, left because a fight broke out: he goes back to it once things are calm (game thread only).
+		constexpr auto          kMealWaits = 60s;
+		RE::FormID              g_mealLeft = 0;
+		Clock::time_point       g_mealUntil{};
+		bool                    g_mealTold = false;  // that meal is one the player told him to eat
+		RE::FormID              g_mealWanted = 0;    // the body the next EatCarcass is for, 0 the nearest
+		RE::FormID              g_lastKill = 0;      // his latest catch, and when
+		Clock::time_point       g_lastKillAt{};
+		constexpr auto          kFreshKill = 10min;
 		std::set<RE::FormID>    g_eatenCarcasses;  // this session; he doesn't go back to a body he's finished
 		std::mutex              g_forageLock;
 		std::string             g_forage;
@@ -2117,7 +2135,7 @@ namespace Canine::Actions
 
 		// The nearest body he'd eat from, on his floor. No line-of-sight test (as with loose food, his nose finds it, and a
 		// body on the ground fails the test too easily); a wall in the way shows up as no headway.
-		RE::Actor* FindCarcass(RE::Actor* a_dog, const Settings& a_settings)
+		RE::Actor* FindCarcass(RE::Actor* a_dog, const Settings& a_settings, const std::function<bool(RE::Actor*)>& a_want = {})
 		{
 			const auto tes = RE::TES::GetSingleton();
 			if (!tes) {
@@ -2130,7 +2148,8 @@ namespace Canine::Actions
 			tes->ForEachReferenceInRange(a_dog, kCarcassRange, [&](RE::TESObjectREFR* a_ref) {
 				const auto actor = a_ref ? a_ref->As<RE::Actor>() : nullptr;
 				if (!actor || actor == a_dog || !actor->IsDead() || actor->IsDisabled() || actor->IsDeleted() || !actor->Is3DLoaded() ||
-					std::abs(actor->GetPosition().z - center.z) > kRouteFloor || !IsMeat(actor, people)) {
+					std::abs(actor->GetPosition().z - center.z) > kRouteFloor || !IsMeat(actor, people) ||
+					(a_want && !a_want(actor))) {
 					return RE::BSContainer::ForEachResult::kContinue;
 				}
 				if (const float distance = actor->GetPosition().GetDistance(center); distance < bestDistance) {
@@ -2193,14 +2212,15 @@ namespace Canine::Actions
 		}
 
 		// The nearest wild animal within what he can take on, belonging to nobody.
-		RE::Actor* FindPrey(RE::Actor* a_dog)
+		// a_want narrows it to some of them.
+		RE::Actor* FindPrey(RE::Actor* a_dog, float a_range = kPreyRange, float a_rise = kPreyRise, const std::function<bool(RE::Actor*)>& a_want = {})
 		{
 			const auto lists = RE::ProcessLists::GetSingleton();
 			if (!lists) {
 				return nullptr;
 			}
 			RE::Actor* best = nullptr;
-			float      bestDistance = kPreyRange;
+			float      bestDistance = a_range;
 			const auto s = SnapshotSettings();
 			for (const auto* list : { &lists->highActorHandles, &lists->middleHighActorHandles }) {
 				for (const auto& handle : *list) {
@@ -2208,14 +2228,14 @@ namespace Canine::Actions
 					const auto actor = ptr.get();
 					if (!actor || actor == a_dog || actor->IsPlayerRef() || actor->IsDead() || !actor->Is3DLoaded() || actor->IsInCombat() ||
 						actor->GetParentCell() != a_dog->GetParentCell() && actor->GetWorldspace() != a_dog->GetWorldspace() ||
-						std::abs(actor->GetPosition().z - a_dog->GetPosition().z) > kPreyRise) {
+						std::abs(actor->GetPosition().z - a_dog->GetPosition().z) > a_rise) {
 						continue;
 					}
 					const float distance = actor->GetPosition().GetDistance(a_dog->GetPosition());
 					const auto  values = actor->AsActorValueOwner();
 					if (distance >= bestDistance || !values || Combat::IsChild(actor) || !HasType(actor, kTypeAnimal) || IsPerson(actor) ||
 						RaceIsOneOf(actor, kNotPrey) || Companion(actor) || actor->GetCrimeFaction() || actor->IsEssential() || actor->IsProtected() ||
-						!CanTake(a_dog, actor, s)) {
+						!CanTake(a_dog, actor, s) || (a_want && !a_want(actor))) {
 						continue;
 					}
 					best = actor;
@@ -2223,6 +2243,26 @@ namespace Canine::Actions
 				}
 			}
 			return best;
+		}
+
+		// The line (Behavior::OrderLine's form) names this kind of animal: the last word of its name ("cat" for a sabre
+		// cat), or another word people use for it. Elk and deer count as one: few players tell them apart.
+		bool LineNames(const std::string& a_line, RE::Actor* a_animal)
+		{
+			const auto says = [&](std::string_view a_word) {
+				return a_line.find(std::format(" {} ", a_word)) != std::string::npos || a_line.find(std::format(" {}s ", a_word)) != std::string::npos;
+			};
+			const auto name = CreatureName(a_animal);
+			const auto space = name.find_last_of(' ');
+			if (says(space == std::string::npos ? name : name.substr(space + 1))) {
+				return true;
+			}
+			static constexpr std::array<std::array<std::string_view, 6>, 3> kSame{ { { "elk", "deer", "stag", "doe", "buck", "fawn" },
+				{ "rabbit", "hare", "bunny", "bunnies", "rabbit", "rabbit" }, { "mudcrab", "crab", "mudcrab", "mudcrab", "mudcrab", "mudcrab" } } };
+			return std::ranges::any_of(kSame, [&](const auto& a_words) {
+				return std::ranges::any_of(a_words, [&](std::string_view a_word) { return name.find(a_word) != std::string::npos; }) &&
+				       std::ranges::any_of(a_words, says);
+			});
 		}
 
 		bool HuntCooled(const Settings& a_settings)
@@ -2527,7 +2567,12 @@ namespace Canine::Actions
 			if (!a_dog || g_napping || g_roam) {
 				return false;
 			}
-			const auto body = FindCarcass(a_dog, SnapshotSettings());
+			const auto wanted = std::exchange(g_mealWanted, 0);
+			const auto s = SnapshotSettings();
+			auto       body = wanted ? FindCarcass(a_dog, s, [wanted](RE::Actor* a_body) { return a_body->GetFormID() == wanted; }) : nullptr;
+			if (!body) {
+				body = FindCarcass(a_dog, s);
+			}
 			if (!body) {
 				logs::info("Carcass: nothing to eat from in reach");
 				return false;
@@ -2542,9 +2587,27 @@ namespace Canine::Actions
 			if (!a_dog || !player || g_napping || g_roam || !RunPackage() || !keyword) {
 				return false;
 			}
-			const auto prey = FindPrey(a_dog);
+			const auto  order = Behavior::OrderLine(Behavior::Order::kHunt, kOrderCarriedOut);
+			const bool  told = !order.empty();
+			const float reach = (std::max)(kOrderPreyRange, static_cast<float>(SnapshotSettings().smellRange));
+			// Sent after one kind of animal, he goes for that kind even when something else is nearer.
+			auto prey = told ? FindPrey(a_dog, reach, kOrderPreyRise, [&](RE::Actor* a_animal) { return LineNames(order, a_animal); }) : nullptr;
+			if (prey) {
+				logs::info("Hunt: the {} they named", CreatureName(prey));
+			} else {
+				prey = FindPrey(a_dog);
+			}
+			if (!prey && told) {
+				prey = FindPrey(a_dog, reach, kOrderPreyRise);
+			}
 			if (!prey) {
-				logs::info("Hunt: nothing on the air to chase");
+				logs::info("Hunt: nothing on the air to chase{}", told ? ", though he was told to" : "");
+				if (told) {
+					// He was sent: say how it went, or his reply leaves everyone thinking he's off on a hunt.
+					PlaySound(a_dog, kWhine);
+					Tell(a_dog, player, std::format("{} casts about with his nose high, this way and that, but there is no game near enough to chase. He stays where he is.",
+						a_dog->GetDisplayFullName()));
+				}
 				return false;
 			}
 			const auto now = Clock::now();
@@ -2553,6 +2616,10 @@ namespace Canine::Actions
 			g_roam = Roam{ RoamKind::kHunt, a_dog->GetFormID(), prey->GetFormID(), now + kHuntFor, player->GetPosition() };
 			logs::info("Hunt: setting off after {}", HuntOdds(a_dog, prey, SnapshotSettings()));
 			g_roam->closest = a_dog->GetPosition().GetDistance(prey->GetPosition());
+			g_roam->leash = (std::max)(kHuntTooFar, prey->GetPosition().GetDistance(player->GetPosition()) + kHuntLeashSlack);
+			if (g_roam->closest > kPreyRange) {
+				g_roam->until += std::chrono::seconds(static_cast<int>((g_roam->closest - kPreyRange) / kHuntPace));
+			}
 			g_roam->closestAt = now;
 			g_roam->legSince = now;
 			g_roaming = true;
@@ -2654,6 +2721,8 @@ namespace Canine::Actions
 				const bool his = Combat::BitToDeath(prey->GetFormID()) || killer.get() == a_dog;
 				Combat::EndHunt(a_dog, his ? "caught it" : "something else got it");
 				if (his) {
+					g_lastKill = prey->GetFormID();
+					g_lastKillAt = Clock::now();
 					Training::Did("hunt");
 				}
 				logs::info("Hunt: the {} is down, {}", name, his ? "his kill"s : std::format("killed by {}", killer ? killer->GetDisplayFullName() : "nobody known"));
@@ -2682,7 +2751,7 @@ namespace Canine::Actions
 				LostTrail(a_dog, name, "out of time");
 				return;
 			}
-			if (a_dog->GetPosition().GetDistance(player->GetPosition()) > kHuntTooFar) {
+			if (a_dog->GetPosition().GetDistance(player->GetPosition()) > g_roam->leash) {
 				LostTrail(a_dog, name, "too far from you");
 				return;
 			}
@@ -2924,6 +2993,12 @@ namespace Canine::Actions
 				why = "couldn't reach it";
 			}
 			if (why) {
+				g_lastFood = 0;  // he didn't get his meal, so the wait between meals doesn't start
+				if (g_roam->kill && why == std::string_view("a fight")) {
+					g_mealLeft = g_roam->target;
+					g_mealTold = false;
+					g_mealUntil = now + kMealWaits;
+				}
 				EndRoam(why);
 				return;
 			}
@@ -2979,6 +3054,54 @@ namespace Canine::Actions
 			SoundLater(a_dog->GetFormID(), 600ms, kShake);
 			logs::info("Carcass: finished {} (hunger -{:.0f} -> {:.1f})", body->GetDisplayFullName(), s.carcassMeal, Drives::Value(Drive::kHunger));
 			EndRoam("done");
+		}
+
+		// Game thread, every tick: a fight took him off his own kill, and it's over: back to the meal.
+		void ResumeMeal(RE::Actor* a_dog)
+		{
+			if (!g_mealLeft || g_roam) {
+				return;
+			}
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto body = RE::TESForm::LookupByID<RE::Actor>(g_mealLeft);
+			if (Clock::now() >= g_mealUntil || (!g_mealTold && Combat::CalledOff()) || !body || !body->IsDead() || body->IsDisabled() || body->IsDeleted() ||
+				!body->Is3DLoaded() || g_eatenCarcasses.contains(g_mealLeft)) {
+				logs::info("Carcass: not going to it after all (too late, called off, or it's gone)");
+				g_mealLeft = 0;
+				return;
+			}
+			if (!a_dog || !player || !a_dog->Is3DLoaded() || a_dog->IsDead() || g_napping || g_downed || MenuOpen() || a_dog->IsInCombat() ||
+				player->IsInCombat() || !Calm(a_dog) || Hurt(a_dog) || PlayerOutOfReach(a_dog, player, kCarcassPlayerFar)) {
+				return;
+			}
+			const auto meal = std::exchange(g_mealLeft, 0);
+			if (g_mealTold) {
+				logs::info("Carcass: told to eat {}, going to it", body->GetDisplayFullName());
+				g_mealWanted = meal;
+				GroundSniff(a_dog, "told to eat", EatCarcass);
+				return;
+			}
+			logs::info("Carcass: the fight is over, back to his kill");
+			BeginCarcass(a_dog, body, true);
+		}
+
+		// Told to attack what he's already hunting, or the kind he has just caught: that's the hunt in other words. Taken
+		// as a fresh order it sent him after the next rabbit and off his meal (2026-12-14).
+		bool AlreadyHunting(const std::string& a_name)
+		{
+			if (!g_roam || a_name.empty() || (g_roam->kind != RoamKind::kHunt && !(g_roam->kind == RoamKind::kCarcass && g_roam->kill))) {
+				return false;
+			}
+			const auto  prey = RE::TESForm::LookupByID<RE::Actor>(g_roam->target);
+			const char* raw = prey ? prey->GetDisplayFullName() : nullptr;
+			if (!raw || !*raw) {
+				return false;
+			}
+			auto lower = [](std::string a_text) {
+				std::ranges::transform(a_text, a_text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				return a_text;
+			};
+			return lower(a_name).find(lower(raw)) != std::string::npos;
 		}
 
 		// Game thread, every tick: while he's down (bleedout) he lies on the ground; up again once he recovers.
@@ -4052,6 +4175,10 @@ namespace Canine::Actions
 					logs::info("Action AttackTarget ({})", a_params);
 					SKSE::GetTaskInterface()->AddTask([id = a_dog->GetFormID(), name] {
 						if (const auto dog = RE::TESForm::LookupByID<RE::Actor>(id)) {
+							if (AlreadyHunting(name)) {
+								logs::info("Attack order on '{}' skipped: that's the hunt he's on", name);
+								return;
+							}
 							Combat::Order(dog, name);
 						}
 					});
@@ -4073,8 +4200,13 @@ namespace Canine::Actions
 				"down and eats what he catches. Trotting or creeping off toward the game is this hunt, not travel. The chase "
 				"burns off all his pent-up energy and the kill makes a meal. Not for people, pets or farm animals.",
 				[](RE::Actor* a_dog) {
-					return PreyInReach() && !g_napping && !g_roaming && (AtLeast(a_dog, Drive::kHunger, kHuntHungry) || AtLeast(a_dog, Drive::kRestless, kPlayfulAt)) &&
-					       Calm(a_dog) && !Hurt(a_dog);
+					// Told to (the player's words sound like it): he needn't be hungry or restless, and the cooldown between
+					// hunts of his own doesn't hold him back. Offered outdoors even with no prey close by: Hunt looks
+					// farther for an order, and says so when there's nothing. Left out, he'd only act out a hunt.
+					const bool own = PreyInReach() && (AtLeast(a_dog, Drive::kHunger, kHuntHungry) || AtLeast(a_dog, Drive::kRestless, kPlayfulAt));
+					const auto cell = a_dog ? a_dog->GetParentCell() : nullptr;
+					const bool told = SnapshotSettings().hunting && cell && !cell->IsInteriorCell() && Behavior::Ordered(Behavior::Order::kHunt, kOrderWindow);
+					return !g_napping && !g_roaming && (own || told) && Calm(a_dog) && !Hurt(a_dog);
 				},
 				[](RE::Actor* a_dog) { return AirSniff(a_dog, "hunt", Hunt); },
 				true },  // top level: listed by name in his reply, so an order to hunt maps straight to it
@@ -4084,14 +4216,20 @@ namespace Canine::Actions
 				"burns off much of his energy; it leaves him soaked and washes any smell out of his coat.",
 				[](RE::Actor* a_dog) {
 					return g_fishNear && FishCooled() && !g_napping && !g_posing && !g_roaming &&
-					       (AtLeast(a_dog, Drive::kHunger, kHuntHungry) || AtLeast(a_dog, Drive::kRestless, kPlayfulAt)) && Calm(a_dog) && !Hurt(a_dog);
+					       (AtLeast(a_dog, Drive::kHunger, kHuntHungry) || AtLeast(a_dog, Drive::kRestless, kPlayfulAt) || Behavior::Ordered(Behavior::Order::kFish, kOrderWindow)) &&
+					       Calm(a_dog) && !Hurt(a_dog);
 				},
 				Fish },
 			{ "EatCarcass",
-				"Use when the dog is hungry and a carcass lies close by: he goes over, lies down to it, tears into it and eats "
-				"his fill. A proper meal.",
-				[](RE::Actor* a_dog) { return g_carcassNear && FoodReady(a_dog) && Calm(a_dog) && !Hurt(a_dog); },
-				[](RE::Actor* a_dog) { return GroundSniff(a_dog, "eat carcass", EatCarcass); } },
+				"Use when the dog eats from a dead animal or body lying close by, such as his own catch, because he is hungry or "
+				"because {{ player.name }} tells him to eat it: he goes over, lies down to it, tears into it and eats his fill. "
+				"A proper meal.",
+				[](RE::Actor* a_dog) {
+					// Told to (the player's words sound like it): hunger and the wait between meals don't hold him back.
+					const bool told = Behavior::Ordered(Behavior::Order::kEat, kOrderWindow) && !MenuOpen() && !g_napping && !g_roaming;
+					return g_carcassNear && (told || FoodReady(a_dog)) && Calm(a_dog) && !Hurt(a_dog);
+				},
+				[](RE::Actor* a_dog) { return GroundSniff(a_dog, "eat carcass", EatCarcass); }, true },
 			// The OAR poses as body language, so the model can pick the one that fits his mood. The lying ones aren't naps:
 			// he stays awake (eyes open, head turning to follow), holds the pose a while, then gets up.
 			{ "PlayBow",
@@ -4369,6 +4507,9 @@ namespace Canine::Actions
 		}
 		ScanFood(a_dog);
 		ScanHunt(a_dog);
+		if (!away) {
+			ResumeMeal(a_dog);
+		}
 		if (!away) {
 			ScanPetters(a_dog);
 		}
@@ -5886,6 +6027,63 @@ namespace Canine::Actions
 		return CDAPI_ACTIVITY_UNKNOWN;
 	}
 
+	bool EatCarcassFor(RE::Actor* a_dog, std::string_view a_line)
+	{
+		const auto s = SnapshotSettings();
+		if (!s.hunting || !a_dog || !a_dog->Is3DLoaded() || a_dog->IsDead()) {
+			return false;
+		}
+		if ((g_roam && g_roam->kind == RoamKind::kCarcass) || (g_sniffFirst && g_sniffFirst->then == EatCarcass)) {
+			logs::info("Told to eat: he's already at a carcass");
+			return true;
+		}
+		// Whole words, in lower case, with a plural s dropped alongside.
+		std::set<std::string> words;
+		std::string           word;
+		for (const char c : std::string(a_line) + " ") {
+			if (std::isalpha(static_cast<unsigned char>(c))) {
+				word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			} else if (!word.empty()) {
+				words.insert(word);
+				if (word.size() > 3 && word.back() == 's') {
+					words.insert(word.substr(0, word.size() - 1));
+				}
+				word.clear();
+			}
+		}
+		// A cut of meat, or a food they carry by its name, is something from the pack.
+		for (const auto cut : { "leg", "haunch", "steak", "chop", "treat", "cooked", "roast", "stew" }) {
+			if (words.contains(cut)) {
+				return false;
+			}
+		}
+		if (Inputs::NamesPackFood(a_line)) {
+			return false;
+		}
+		// Named: the last word of the animal's name ("cat" for a sabre cat) is in the line.
+		auto body = FindCarcass(a_dog, s, [&](RE::Actor* a_body) {
+			const auto name = CreatureName(a_body);
+			const auto space = name.find_last_of(' ');
+			return words.contains(space == std::string::npos ? name : name.substr(space + 1));
+		});
+		if (!body && g_lastKill && Clock::now() - g_lastKillAt < kFreshKill &&
+			(words.contains("eat") || words.contains("kill") || words.contains("catch") || words.contains("carcass"))) {
+			body = FindCarcass(a_dog, s, [](RE::Actor* a_body) { return a_body->GetFormID() == g_lastKill; });
+		}
+		if (!body) {
+			return false;
+		}
+		logs::info("Told to eat: that's the {} lying {:.0f} units away, nothing taken from the pack", CreatureName(body),
+			a_dog->GetPosition().GetDistance(body->GetPosition()));
+		g_mealLeft = body->GetFormID();
+		g_mealTold = true;
+		g_mealUntil = Clock::now() + kMealWaits;
+		if (g_napping) {
+			Wake("told to eat");
+		}
+		return true;
+	}
+
 	bool FoodErrand()
 	{
 		if (!g_roaming || !g_roam) {
@@ -6078,6 +6276,9 @@ namespace Canine::Actions
 		g_lastHunt = 0;
 		g_nextHuntScan = {};
 		g_eatenCarcasses.clear();
+		g_mealLeft = 0;
+		g_mealWanted = 0;
+		g_lastKill = 0;
 		g_forageNoted = 0;
 		g_forageUntil.reset();
 		g_forageQuietUntil.reset();

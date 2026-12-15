@@ -23,6 +23,7 @@ namespace Canine::Inputs
 
 	// Game thread: the player offered him food in words. Moves the best matching food from the player's pack to his
 	// inventory (he then eats it like any meal). False when there was nothing to give or it was on its way already.
+	bool NamesPackFood(std::string_view a_line);  // game thread: the line names, in full, a food the player carries
 	bool FeedFromPlayer(RE::Actor* a_dog, std::string_view a_line);
 
 	// Any thread: the player just offered food in words, so talk-to-feed will hand it over shortly.
