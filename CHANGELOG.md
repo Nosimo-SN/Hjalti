@@ -49,8 +49,8 @@ would give him the same instructions twice.
 
 - Following a sneaking player, he falls behind and alternates between sneaking and running to catch up.
 - When downed, he may not stay down.
-- Not yet confirmed in game: the settings book, the named run-off spots, the "go find your ball" line, errands, and
-  C API versions 2 and 3.
+- Not yet confirmed in game: fetching the sphere from far away (it works through several doors, from inside a castle to
+  outside), and C API versions 2 and 3.
 
 ## 0.26.7 (pre-release, 2026-11-16)
 
