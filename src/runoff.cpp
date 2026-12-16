@@ -476,17 +476,25 @@ namespace Canine::RunOff
 		};
 
 		template <class... Args>
-		void SeverNative(std::string_view a_function, std::function<void(const RE::BSScript::Variable&)> a_then, Args... a_args)
+		bool SeverStatic(std::string_view a_script, std::string_view a_function, std::function<void(const RE::BSScript::Variable&)> a_then, Args... a_args)
 		{
 			const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
 			if (!vm) {
-				return;
+				return false;
 			}
 			std::unique_ptr<RE::BSScript::IFunctionArguments> args{ RE::MakeFunctionArguments(std::move(a_args)...) };
 			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> result{ new Returns(std::move(a_then)) };
-			if (!vm->DispatchStaticCall("SeverActionsNative", a_function, args.get(), result)) {
-				logs::warn("Run-off: SeverActionsNative.{} could not be called", a_function);
+			if (!vm->DispatchStaticCall(RE::BSFixedString(a_script), a_function, args.get(), result)) {
+				logs::warn("Run-off: {}.{} could not be called", a_script, a_function);
+				return false;
 			}
+			return true;
+		}
+
+		template <class... Args>
+		void SeverNative(std::string_view a_function, std::function<void(const RE::BSScript::Variable&)> a_then, Args... a_args)
+		{
+			SeverStatic("SeverActionsNative"sv, a_function, std::move(a_then), std::move(a_args)...);
 		}
 
 		// SeverActions' off-screen life writes a dismissed follower's day at their SeverActions home, by its name. While he's
@@ -1384,7 +1392,7 @@ namespace Canine::RunOff
 	//   2  waiting where he was told to: "Follow me, boy."  "Go home, boy."
 	//   3  following:                    "Stay here, boy."  "Go home, boy."
 	// Picking a line raises the game's topic-info event, heard here; SeverActions' follower manager does the work:
-	//   follow  RegisterFollower (recruit), or CompanionFollow when he was only waiting; a bark
+	//   follow  RegisterFollower (recruit), or CompanionFollow when he's on the roster and was only waiting; a bark
 	//   stay    CompanionWait (its wait package); a bark
 	//   home    a whimper; with a SeverActions home, DismissCompanion (it walks him there); with none, a run-off that
 	//           starts at once
@@ -1511,8 +1519,33 @@ namespace Canine::RunOff
 				Actions::Wake("told to follow");
 				Actions::StopRoam("told to follow");
 				if (state == 2) {
-					logs::info("Commands: follow: he was waiting; SeverActions' CompanionFollow");
-					Sever(dog, "CompanionFollow"sv, false);
+					// CompanionFollow never puts him on SeverActions' roster: a dog at home with an old wait mark on him
+					// followed but wasn't a companion (2026-12-15). Only one already on the roster resumes; any other is
+					// recruited, which ends the wait too.
+					const auto id = dog->GetFormID();
+					RE::Actor* asked = dog;
+					const bool called = SeverStatic(
+						"SeverActionsNativeExt"sv, "Native_GetIsFollower"sv, [id](const RE::BSScript::Variable& a_onRoster) {
+							const bool onRoster = a_onRoster.IsBool() && a_onRoster.GetBool();
+							SKSE::GetTaskInterface()->AddTask([id, onRoster] {
+								const auto dog = RE::TESForm::LookupByID<RE::Actor>(id);
+								if (!dog || dog->IsDead() || g_dogId.load() != id) {
+									return;  // a load came between
+								}
+								if (onRoster) {
+									logs::info("Commands: follow: a companion who was waiting; SeverActions' CompanionFollow");
+									Sever(dog, "CompanionFollow"sv, false);
+								} else {
+									logs::info("Commands: follow: waiting but not on the roster; SeverActions' RegisterFollower (recruit)");
+									Sever(dog, "RegisterFollower"sv, false);
+								}
+							});
+						},
+						asked);
+					if (!called) {
+						logs::info("Commands: follow: the roster couldn't be asked; SeverActions' RegisterFollower (recruit)");
+						Sever(dog, "RegisterFollower"sv, false);
+					}
 				} else {
 					logs::info("Commands: follow: SeverActions' RegisterFollower (recruit)");
 					Sever(dog, "RegisterFollower"sv, false);

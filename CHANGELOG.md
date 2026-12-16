@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.26.42 (pre-release, 2026-12-15)
+
+Updating from 0.26.41: replace the old mod folder. Only the DLL and version numbers changed.
+
+### Fixed
+
+- "Follow me, boy." makes him a SeverActions companion again when he still carries an old wait mark. He followed, but
+  SeverActions didn't list him.
+
+### Known issues
+
+- The known issues under 0.26.41 and 0.26.36 still apply.
+
 ## 0.26.41 (pre-release, 2026-12-14)
 
 Updating from 0.26.36: replace the old mod folder. Only the DLL and version numbers changed.
