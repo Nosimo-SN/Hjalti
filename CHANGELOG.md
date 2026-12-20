@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.26.46 (pre-release, 2026-12-20)
+
+Covers 0.26.43 to 0.26.46, which were built and played but not released separately. Updating from 0.26.42: replace the
+old mod folder. The DLL and SN_Dog.esp changed.
+
+### New
+
+- **Run-offs inside inns.** On a run-off to an inn he now goes in through its door and wanders the common room, instead
+  of standing with his nose against the outside door. If the door is locked and nobody is watching, he goes in anyway.
+- **"Go find your ball" survives a load.** A fetch you asked for is kept in the save and carries on after loading.
+  An errand another mod started through the C API still ends with result "load".
+
+### Fixed
+
+- His dialogue lines could show but not be picked. Talking to him now wakes him from a nap and turns his AI back on, and
+  the dialogue menu is told it may take a pick when the game's own "voice ready" notice never arrives.
+- A run-off to an inn carried over from an older save, with him unloaded, no longer stalls.
+
+### Changed
+
+- Extra logging around his dialogue menu (topics, open menus, input) to track down any remaining unpickable lines.
+
+### Known issues
+
+- Not yet confirmed in game: picking his dialogue lines after the fix, run-offs inside inns, and the ball fetch
+  carrying on after a load.
+- The known issues under 0.26.42 and earlier still apply.
+
 ## 0.26.42 (pre-release, 2026-12-15)
 
 Updating from 0.26.41: replace the old mod folder. Only the DLL and version numbers changed.

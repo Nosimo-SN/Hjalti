@@ -180,8 +180,9 @@ CDAPI_EXPORT uint32_t CDAPI_RequestTravel(uint32_t actorRefID, uint32_t targetRe
  *   typedef uint32_t (*CDAPI_GetSphere_t)(void* output, uint32_t outputSize);
  *   typedef uint32_t (*CDAPI_PlaceSphere_t)(uint32_t holderRefID);
  *
- * One errand at a time. Starting one replaces the running one (which ends as CANCELLED). Errands don't survive a
- * save load: one under way when the game is loaded ends with result "load".
+ * One errand at a time. Starting one replaces the running one (which ends as CANCELLED). Errands started
+ * through this API don't survive a save load: one under way when the game is loaded ends with result "load". A sphere
+ * fetch the player asked for directly is kept in the save and carries on.
  *
  * Mod events (SKSE ModEvents, for Papyrus: RegisterForModEvent(name, "Callback") with
  * Event Callback(String eventName, String strArg, Float numArg, Form sender)):

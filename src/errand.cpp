@@ -48,6 +48,8 @@ namespace Canine::Errand
 		constexpr float kLoadDoorReach = 250.0f;
 		constexpr float kElsewhereStride = 300.0f; // the target elsewhere: moving on this far counts as headway
 
+		constexpr std::size_t kMaxText = 512;      // a description or source in the save
+
 		enum class Mode : std::uint32_t { kNone = CDAPI_ERRAND_MODE_NONE, kLead = CDAPI_ERRAND_MODE_LEAD, kFetch = CDAPI_ERRAND_MODE_FETCH };
 		enum class State : std::uint32_t
 		{
@@ -98,6 +100,31 @@ namespace Canine::Errand
 		RE::TESPackage*   g_applied = nullptr;
 		std::uint32_t     g_loadEnded = 0;  // an errand a load cut short: its ErrandEnded goes out on the next tick
 		RE::FormID        g_loadEndedTarget = 0;
+
+		// The errand in the save (2026-12-20). Read before the dog is found again, so it waits for the first tick with him.
+		struct Saved
+		{
+			std::uint32_t id = 0;
+			std::uint32_t mode = 0;
+			std::uint32_t state = 0;
+			std::uint32_t flags = 0;
+			std::uint32_t package = 0;  // the override on him: 0 none, 1 run, 2 walk, 3 hold
+			RE::FormID    target = 0;
+			float         startedDay = 0.0f;
+			std::uint8_t  unregistered = 0;
+			std::uint8_t  toHolder = 0;
+			std::string   description;
+			std::string   source;
+
+			// The player's own "go find your ball" carries on; what another mod asked for is that mod's to ask again.
+			bool Resumes() const
+			{
+				return source != "C API" && (mode == CDAPI_ERRAND_MODE_FETCH || toHolder);
+			}
+		};
+		std::optional<Saved> g_saved;
+		bool                 g_recordRead = false;  // the save had an errand record (0.26.46 on)
+		bool                 g_checkOld = false;    // a save from before that: look for a fetch under way in it
 
 		std::mutex     g_lock;
 		CDAPI_ErrandV1 g_snap{};
@@ -346,6 +373,8 @@ namespace Canine::Errand
 			if (g_active) {
 				Finish(a_dog, State::kCancelled, "replaced");
 			}
+			g_saved.reset();  // one from the save not taken up yet: this one takes its place
+			g_checkOld = false;
 			g_run = {};
 			g_run.id = a_id ? a_id : ++g_nextId;
 			g_run.mode = a_mode;
@@ -687,6 +716,117 @@ namespace Canine::Errand
 		}
 	}
 
+	namespace
+	{
+		RE::TESPackage* PackageOf(std::uint32_t a_code)
+		{
+			return a_code == 1 ? RunPackage() : a_code == 2 ? WalkPackage() : a_code == 3 ? HoldPackage() : nullptr;
+		}
+
+		std::uint32_t CodeOf(RE::TESPackage* a_package)
+		{
+			return !a_package ? 0u : a_package == RunPackage() ? 1u : a_package == WalkPackage() ? 2u : 3u;
+		}
+
+		// A save from before errands were kept (up to 0.26.45): the quest's Target alias still holds what he was sent
+		// to, where a finished errand leaves the player in it.
+		std::optional<Saved> FromOldSave(RE::Actor* a_dog)
+		{
+			const auto quest = Form<RE::TESQuest>(kQuestId, kPlugin);
+			if (!quest) {
+				return std::nullopt;
+			}
+			RE::NiPointer<RE::TESObjectREFR> at;
+			{
+				RE::BSReadLockGuard locker(quest->aliasAccessLock);
+				if (const auto it = quest->refAliasMap.find(kTargetAlias); it != quest->refAliasMap.end()) {
+					at = it->second.get();
+				}
+			}
+			if (!at || at->IsPlayerRef()) {
+				return std::nullopt;
+			}
+			const auto where = Sphere::Location();
+			const bool carrying = where == Sphere::Where::kDog;
+			if (!carrying && ((where != Sphere::Where::kWorld && where != Sphere::Where::kContainer) || Sphere::Target() != at.get())) {
+				return std::nullopt;
+			}
+			Saved saved;
+			saved.mode = CDAPI_ERRAND_MODE_FETCH;
+			saved.state = carrying ? CDAPI_ERRAND_RETURNING : CDAPI_ERRAND_GOING;
+			saved.package = 1;
+			saved.target = at->GetFormID();
+			saved.startedDay = Today();
+			saved.unregistered = Actions::IsFollowing(a_dog) ? 0 : 1;
+			saved.description = "where it was left";
+			saved.source = "an older save";
+			return saved;
+		}
+
+		// First tick with him after a load: the errand in the save carries on, or what it left on him is cleared.
+		void AfterLoad(RE::Actor* a_dog)
+		{
+			if (std::exchange(g_checkOld, false)) {
+				g_saved = FromOldSave(a_dog);
+			}
+			if (!g_saved) {
+				return;
+			}
+			const Saved saved = std::move(*g_saved);
+			g_saved.reset();
+			const auto left = PackageOf(saved.package);
+			if (!saved.Resumes()) {
+				// The run package is the run-off's too: on one, it stays.
+				g_applied = left == RunPackage() && RunOff::Active() ? nullptr : left;
+				Apply(a_dog, nullptr);
+				FillTarget(nullptr);
+				a_dog->EvaluatePackage(true, true);
+				if (saved.unregistered) {
+					RunOff::SetFollower(a_dog, true);
+				}
+				logs::info("Errand {}: under way in this save, asked for by another mod; ended", saved.id);
+				return;
+			}
+			const auto where = Sphere::Location();
+			const auto sphere = Sphere::Target();
+			g_run = {};
+			g_run.id = saved.id ? saved.id : ++g_nextId;
+			g_run.mode = saved.toHolder ? Mode::kLead : Mode::kFetch;
+			g_run.flags = saved.flags;
+			g_run.target = sphere ? sphere->GetFormID() : saved.target;
+			g_run.description = saved.description;
+			g_run.source = saved.source;
+			g_run.startedDay = saved.startedDay;
+			g_run.stateSinceDay = Today();
+			g_run.unregistered = saved.unregistered != 0;
+			g_run.toHolder = saved.toHolder != 0;
+			g_run.closestAt = Clock::now();
+			// With it in his jaws he's on the way back; otherwise he's still on the way to it, whatever the save said.
+			const bool back = !g_run.toHolder && where == Sphere::Where::kDog;
+			g_run.state = back ? State::kReturning : State::kGoing;
+			g_active = true;
+			g_activeFlag = true;
+			RE::TESObjectREFR* at = back ? RE::PlayerCharacter::GetSingleton() : sphere;
+			if (at) {
+				Aim(a_dog, at);
+			}
+			if (!back && sphere) {
+				FillTarget(sphere);
+			}
+			const auto wanted = g_run.toHolder ? WalkPackage() : RunPackage();
+			g_applied = left;
+			if (left == wanted) {
+				Override(a_dog, wanted, true);  // again: whether the save kept it isn't ours to know
+			} else {
+				Apply(a_dog, wanted);
+			}
+			a_dog->EvaluatePackage(true, true);
+			logs::info("Errand {} ({}): carries on after the load, {}{}", g_run.id, g_run.source,
+				back ? "bringing the sphere back"s : std::format("on the way to {:08X} '{}'", g_run.target, g_run.description),
+				g_run.unregistered ? "; back on the follower list when it's done" : "");
+		}
+	}
+
 	std::uint32_t StartLead(RE::TESObjectREFR* a_target, float a_radius, std::string a_description, std::uint32_t a_flags,
 		std::string_view a_source, std::uint32_t a_id)
 	{
@@ -785,6 +925,9 @@ namespace Canine::Errand
 			g_run.id = id;
 			g_loadEnded = 0;
 		}
+		if (a_dog && !g_active) {
+			AfterLoad(a_dog);
+		}
 		if (!g_active) {
 			Publish(a_dog);
 			return;
@@ -832,18 +975,99 @@ namespace Canine::Errand
 
 	void ResetSession()
 	{
-		if (g_active) {
+		g_loadEnded = 0;
+		g_checkOld = !std::exchange(g_recordRead, false);
+		if (g_active && !(g_saved && g_saved->Resumes() && g_saved->id == g_run.id)) {
 			g_loadEnded = g_run.id;
 			g_loadEndedTarget = g_run.target;
 			logs::info("Errand {}: a load cut it short", g_run.id);
+		} else if (!g_active && g_saved && !g_saved->Resumes()) {
+			g_loadEnded = g_saved->id;
+			g_loadEndedTarget = g_saved->target;
 		}
 		g_active = false;
 		g_activeFlag = false;
-		g_applied = nullptr;  // the loaded game has its own overrides (the errand's, if saved mid-errand, go with the next Apply)
+		g_applied = nullptr;  // the loaded game has its own overrides (an errand's, if saved mid-errand: AfterLoad)
 		g_run.state = g_run.id ? State::kCancelled : State::kIdle;
 		g_run.result = g_run.id ? "load" : "";
 		std::scoped_lock lock(g_lock);
 		g_snapValid = false;
+	}
+
+	void Save(SKSE::SerializationInterface* a_intfc)
+	{
+		if (g_checkOld && !g_active) {
+			return;  // an older save not looked into yet: saved again as it was
+		}
+		if (!a_intfc->OpenRecord(kRecord, 1)) {
+			return;
+		}
+		Saved now;
+		if (g_active) {
+			now = { g_run.id, static_cast<std::uint32_t>(g_run.mode), static_cast<std::uint32_t>(g_run.state), g_run.flags, CodeOf(g_applied),
+				g_run.target, g_run.startedDay, static_cast<std::uint8_t>(g_run.unregistered), static_cast<std::uint8_t>(g_run.toHolder),
+				g_run.description, g_run.source };
+		} else if (g_saved) {
+			now = *g_saved;  // loaded, and he hasn't turned up yet
+		}
+		const auto text = [&](const std::string& a_text) {
+			const auto size = static_cast<std::uint32_t>((std::min)(a_text.size(), kMaxText));
+			a_intfc->WriteRecordData(size);
+			if (size) {
+				a_intfc->WriteRecordData(a_text.data(), size);
+			}
+		};
+		a_intfc->WriteRecordData(now.mode);  // 0: none under way
+		a_intfc->WriteRecordData(now.id);
+		a_intfc->WriteRecordData(now.state);
+		a_intfc->WriteRecordData(now.flags);
+		a_intfc->WriteRecordData(now.package);
+		a_intfc->WriteRecordData(now.target);
+		a_intfc->WriteRecordData(now.startedDay);
+		a_intfc->WriteRecordData(now.unregistered);
+		a_intfc->WriteRecordData(now.toHolder);
+		text(now.description);
+		text(now.source);
+	}
+
+	void LoadRecord(SKSE::SerializationInterface* a_intfc, std::uint32_t a_version)
+	{
+		g_recordRead = true;
+		if (a_version != 1) {
+			return;
+		}
+		Saved saved;
+		const auto text = [&](std::string& a_text) {
+			std::uint32_t size = 0;
+			if (!a_intfc->ReadRecordData(size) || size > kMaxText) {
+				return false;
+			}
+			a_text.resize(size);
+			return size == 0 || a_intfc->ReadRecordData(a_text.data(), size) == size;
+		};
+		if (!a_intfc->ReadRecordData(saved.mode) || !a_intfc->ReadRecordData(saved.id) || !a_intfc->ReadRecordData(saved.state) ||
+			!a_intfc->ReadRecordData(saved.flags) || !a_intfc->ReadRecordData(saved.package) || !a_intfc->ReadRecordData(saved.target) ||
+			!a_intfc->ReadRecordData(saved.startedDay) || !a_intfc->ReadRecordData(saved.unregistered) ||
+			!a_intfc->ReadRecordData(saved.toHolder) || !text(saved.description) || !text(saved.source)) {
+			logs::warn("Errand: the save's record could not be read");
+			return;
+		}
+		if (saved.mode == CDAPI_ERRAND_MODE_NONE) {
+			return;
+		}
+		RE::FormID resolved = 0;
+		saved.target = saved.target && a_intfc->ResolveFormID(saved.target, resolved) ? resolved : 0;
+		if (g_nextId < saved.id) {
+			g_nextId = saved.id;  // ids stay unique
+		}
+		g_saved = std::move(saved);
+	}
+
+	void Revert()
+	{
+		g_saved.reset();
+		g_recordRead = false;
+		g_checkOld = false;
 	}
 
 	namespace

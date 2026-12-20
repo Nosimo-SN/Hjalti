@@ -318,7 +318,8 @@ namespace Canine::RunOff
 			}
 			if (!marker) {
 				const auto         base = RE::TESForm::LookupByID<RE::TESBoundObject>(kXMarkerHeading);
-				RE::TESObjectREFR* anchor = a_dog ? static_cast<RE::TESObjectREFR*>(a_dog) : RE::PlayerCharacter::GetSingleton();
+				// He may be unloaded (a trip to an inn taken over from an older save): the player always has a loaded cell.
+				RE::TESObjectREFR* anchor = a_dog && a_dog->Is3DLoaded() ? static_cast<RE::TESObjectREFR*>(a_dog) : RE::PlayerCharacter::GetSingleton();
 				const auto         made = base && anchor ? anchor->PlaceObjectAtMe(base, true) : RE::NiPointer<RE::TESObjectREFR>{};
 				if (!made) {
 					logs::warn("Run-off: couldn't make a marker for '{}'", a_spot.name);
@@ -338,6 +339,26 @@ namespace Canine::RunOff
 					a_spot.pos.y, a_spot.pos.z, a_spot.space->GetFormID());
 			}
 			return marker;
+		}
+
+		// Inside an inn (the user, 2026-12-19): where its outside door lets people in, so he sandboxes in the common room.
+		// Aimed at the door itself he stood with his nose against it. None if the door's other side can't be found.
+		std::optional<NamedSpot> Inside(const Place& a_place)
+		{
+			const auto door = Spot(a_place);
+			const auto extra = door ? door->extraList.GetByType<RE::ExtraTeleport>() : nullptr;
+			const auto teleport = extra ? extra->teleportData : nullptr;
+			const auto other = teleport ? teleport->linkedDoor.get() : RE::NiPointer<RE::TESObjectREFR>{};
+			const auto cell = other ? (other->GetParentCell() ? other->GetParentCell() : other->GetSaveParentCell()) : nullptr;
+			if (!cell || !cell->IsInteriorCell()) {
+				return std::nullopt;
+			}
+			NamedSpot spot;
+			spot.key = std::format("inn/{}", a_place.key);
+			spot.name = std::string(a_place.name);
+			spot.space = cell;
+			spot.pos = teleport->position;
+			return spot;
 		}
 
 		// "near Riverwood": the spot's location walked up to its town, else the location itself, else its hold.
@@ -528,7 +549,7 @@ namespace Canine::RunOff
 		{
 			std::string        name;   // "the Bannered Mare", "the hunters' camp"
 			std::string        where;  // "in Whiterun", "near Riverwood"
-			std::string        at;     // "outside the Bannered Mare", "at the hunters' camp"
+			std::string        at;     // "at the Bannered Mare", "at the hunters' camp"
 			std::string        home;   // SeverActions' home name: the inn's town, or the spot itself
 			RE::TESObjectREFR* ref = nullptr;  // what his packages aim at (a spot's marker only once made)
 		};
@@ -572,7 +593,7 @@ namespace Canine::RunOff
 				g_state.held = false;
 			}
 			if (const auto inn = Inn()) {
-				return Dest{ std::string(inn->name), std::string(inn->where), std::format("outside {}", inn->name), LocationName(*inn), Spot(*inn) };
+				return Dest{ std::string(inn->name), std::string(inn->where), std::format("at {}", inn->name), LocationName(*inn), Spot(*inn) };
 			}
 			if (const auto spot = CurrentSpot()) {
 				return Dest{ spot->name, Near(spot->owner), std::format("at {}", spot->name), Capital(spot->name), g_spotMarker.get().get() };
@@ -726,6 +747,12 @@ namespace Canine::RunOff
 					return place->ref;
 				}
 				if (const auto inn = Inn()) {
+					if (const auto inside = Inside(*inn)) {
+						if (const auto marker = SpotMarker(a_dog, *inside)) {
+							return marker;
+						}
+					}
+					logs::warn("Run-off: no way into {} found; he stays at its door", inn->name);
 					return Spot(*inn);
 				}
 				if (const auto spot = CurrentSpot()) {
@@ -1163,6 +1190,40 @@ namespace Canine::RunOff
 		}
 	}
 
+	namespace
+	{
+		constexpr float kAtDoor = 400.0f;  // unloaded this close to the inn's outside door: at it
+		float           g_atDoorDay = -1.0f;
+
+		std::optional<std::chrono::steady_clock::time_point> g_wanderLogAt;
+		RE::NiPoint3 g_wanderFrom;
+		int          g_wanderLogs = 0;
+
+		// Whether he really wanders where he's staying, every 30 s while he's in sight (the first 20 a session).
+		void LogWander(RE::Actor* a_dog)
+		{
+			if (!a_dog->Is3DLoaded()) {
+				g_wanderLogAt.reset();
+				return;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (g_wanderLogs >= 20 || (g_wanderLogAt && now < *g_wanderLogAt)) {
+				return;
+			}
+			const auto pos = a_dog->GetPosition();
+			const auto cell = a_dog->GetParentCell();
+			const auto package = a_dog->GetCurrentPackage();
+			if (g_wanderLogAt) {
+				++g_wanderLogs;
+				logs::info("Run-off: staying: {:.0f} units from where he was 30 s ago, at ({:.0f}, {:.0f}, {:.0f}) in {} {:08X}, package {:08X}",
+					pos.GetDistance(g_wanderFrom), pos.x, pos.y, pos.z, cell && cell->IsInteriorCell() ? "interior" : "exterior",
+					cell ? cell->GetFormID() : 0, package ? package->GetFormID() : 0);
+			}
+			g_wanderFrom = pos;
+			g_wanderLogAt = now + std::chrono::seconds(30);
+		}
+	}
+
 	static void Step(RE::Actor* a_dog, const Settings& a_settings)
 	{
 		if (g_state.phase == Phase::kNone) {
@@ -1194,9 +1255,32 @@ namespace Canine::RunOff
 			{
 				const auto place = Current();
 				const auto spot = place ? place->ref : nullptr;
-				const bool sameSpace = spot && (spot->GetWorldspace() ? a_dog->GetWorldspace() == spot->GetWorldspace() :
-				                                                        a_dog->GetParentCell() == spot->GetParentCell());
-				if (sameSpace && a_dog->GetPosition().GetDistance(spot->GetPosition()) < kArrived) {
+				bool there = false;
+				const auto inn = g_state.customRef ? nullptr : Inn();
+				if (const auto inside = inn ? Inside(*inn) : std::nullopt) {
+					there = a_dog->GetParentCell() == inside->space && a_dog->GetPosition().GetDistance(inside->pos) < kArrived;
+					// Stuck at the outside door with nobody to see it (it's locked, say): in he goes. He'd never arrive
+					// otherwise, and so never come back.
+					const bool atDoor = !there && spot && !a_dog->Is3DLoaded() && a_dog->GetWorldspace() && a_dog->GetWorldspace() == spot->GetWorldspace() &&
+					                    a_dog->GetPosition().GetDistance(spot->GetPosition()) < kAtDoor;
+					if (!atDoor) {
+						g_atDoorDay = -1.0f;
+					} else if (g_atDoorDay < 0.0f) {
+						g_atDoorDay = Today();
+					} else if (Today() - g_atDoorDay > kHour) {
+						g_atDoorDay = -1.0f;
+						if (const auto marker = SpotMarker(a_dog, *inside)) {
+							logs::info("Run-off: an hour at the door of {}, out of sight; moved inside", inn->name);
+							a_dog->MoveTo(marker);
+							there = true;
+						}
+					}
+				} else {
+					const bool sameSpace = spot && (spot->GetWorldspace() ? a_dog->GetWorldspace() == spot->GetWorldspace() :
+					                                                        a_dog->GetParentCell() == spot->GetParentCell());
+					there = sameSpace && a_dog->GetPosition().GetDistance(spot->GetPosition()) < kArrived;
+				}
+				if (there) {
 					SetPhase(Phase::kLoitering);
 					g_state.arrivedDay = Today();
 					logs::info("Run-off: he has reached {}", place->name);
@@ -1208,6 +1292,7 @@ namespace Canine::RunOff
 			}
 		case Phase::kLoitering:
 			{
+				LogWander(a_dog);
 				if (g_state.held) {
 					break;  // sent here through the C API: he stays until asked to move, or recruited
 				}
@@ -1481,6 +1566,288 @@ namespace Canine::RunOff
 
 		std::chrono::steady_clock::time_point g_lastCommand{};
 
+		// The dialogue menu on him (2026-12-19: his lines sometimes showed but couldn't be picked, with nothing in the
+		// log to say what he was doing). Logged when it opens and when it closes without a line; a nap ends as it
+		// opens, since a settled nap has his AI off and an actor with no AI can't answer a line.
+		bool                                  g_dialogueOnHim = false;  // game thread
+		bool                                  g_dialoguePicked = false;
+		std::chrono::steady_clock::time_point g_dialogueOpened{};
+
+		// What the game's own topic manager says about the open menu: a line still being spoken, a greeting under way or
+		// a wait to advance are what keep a topic from being picked.
+		std::string TopicState()
+		{
+			const auto topics = RE::MenuTopicManager::GetSingleton();
+			if (!topics) {
+				return "no topic manager";
+			}
+			int lines = 0;
+			if (topics->dialogueList) {
+				for (const auto line : *topics->dialogueList) {
+					lines += line ? 1 : 0;
+				}
+			}
+			return std::format("{} line(s) listed, speaking info {:08X}, greeting {}, waiting to advance {}, advance requested {}, can skip {}, "
+							   "force goodbye {}, shutting {}",
+				lines, topics->currentTopicInfo ? topics->currentTopicInfo->GetFormID() : 0, topics->isGreetingPlayer, topics->waitingToAdvance,
+				topics->advanceRequested, topics->canSkip, topics->forceGoodbye, topics->shutMenu);
+		}
+
+		// What sits round the dialogue menu: every open menu (the last one listed gets the input first), the control
+		// contexts, and the switches that make the game ignore keys. The topic list was healthy on a broken open
+		// (2026-12-19: 7 lines listed, nothing speaking), so the block is on the input side.
+		std::string MenuState()
+		{
+			std::string out = "menus:";
+			if (const auto ui = RE::UI::GetSingleton()) {
+				for (const auto& menu : ui->menuStack) {
+					std::string name = "?";
+					for (const auto& [key, entry] : ui->menuMap) {
+						if (entry.menu.get() == menu.get()) {
+							name = key.c_str();
+							break;
+						}
+					}
+					out += std::format(" {} [flags {:X}, context {}, depth {}]", name, menu ? menu->menuFlags.underlying() : 0u,
+						menu ? static_cast<int>(menu->inputContext.underlying()) : -1, menu ? static_cast<int>(menu->depthPriority) : 0);
+				}
+				out += std::format("; pausing {}, menu system visible {}, closing all {}", ui->numPausesGame, ui->menuSystemVisible, ui->closingAllMenus);
+			}
+			if (const auto map = RE::ControlMap::GetSingleton()) {
+				const auto& data = map->GetRuntimeData();
+				out += "; contexts:";
+				for (const auto context : data.contextPriorityStack) {
+					out += std::format(" {}", static_cast<int>(context));
+				}
+				out += std::format("; controls enabled {:X}, text entry {}, ignoring keyboard and mouse {}", data.enabledControls.underlying(),
+					static_cast<int>(data.textEntryCount), data.ignoreKeyboardMouse);
+			}
+			if (const auto menus = RE::MenuControls::GetSingleton()) {
+				const auto& data = menus->GetRuntimeData();
+				out += std::format("; menu controls: processing {}, remap {}, beast form {}", data.isProcessing, data.remapMode, data.beastForm);
+			}
+			return out;
+		}
+
+		// Deeper than MenuState (2026-12-20: a broken open matched a working one on menus, contexts, controls and
+		// presses arriving): the topic manager's remaining switches, each listed line, his own speech state, and what
+		// the menu's movie itself says about taking a pick.
+		std::string DeepState()
+		{
+			std::string out;
+			const auto topics = RE::MenuTopicManager::GetSingleton();
+			if (topics) {
+				out += std::format("manager: menu open {}, advance in progress {}, close in progress {}, line skipped {}, skip head response {}, "
+								   "selected node {}, last picked '{}', root info {:08X}, last info {:08X}, blocking branches {}",
+					topics->menuOpen, topics->advanceInProgress, topics->closeInProgress, topics->lineSkipped, topics->skipHeadResponse,
+					topics->selectedResponseNode != nullptr, topics->lastSelectedDialogue ? topics->lastSelectedDialogue->topicText.c_str() : "",
+					topics->rootTopicInfo ? topics->rootTopicInfo->GetFormID() : 0, topics->lastTopicInfo ? topics->lastTopicInfo->GetFormID() : 0,
+					topics->blockingBranches.size());
+				if (topics->dialogueList) {
+					out += "; lines:";
+					for (const auto line : *topics->dialogueList) {
+						if (line) {
+							out += std::format(" ['{}' topic {:08X} info {:08X} flags {}{}{} never said {}]", line->topicText.c_str(),
+								line->parentTopic ? line->parentTopic->GetFormID() : 0, line->parentTopicInfo ? line->parentTopicInfo->GetFormID() : 0,
+								line->unk10 ? 1 : 0, line->unk11 ? 1 : 0, line->unk12 ? 1 : 0, line->neverSaid);
+						}
+					}
+				}
+			}
+			if (const auto dog = g_dog.get().get()) {
+				const auto& data = dog->GetActorRuntimeData();
+				out += std::format("; him: bool bits {:X}, voice timer {:.2f}", data.boolBits.underlying(), data.voiceTimer);
+			}
+			const auto ui = RE::UI::GetSingleton();
+			const auto menu = ui ? ui->GetMenu(RE::DialogueMenu::MENU_NAME) : nullptr;
+			if (menu && menu->uiMovie) {
+				out += "; movie:";
+				static constexpr std::array kPaths{ "eMenuState", "bAllowProgress", "bFadedIn", "iAllowProgressTimerID", "TopicList.iSelectedIndex",
+					"TopicList.selectedIndex", "TopicList.EntriesA.length", "TopicList.entryList.length", "TopicList.bDisableInput",
+					"TopicList.disableInput", "TopicList.bDisableSelection", "TopicList.disableSelection", "TopicList.iPlatform",
+					"TopicListHolder._visible", "TopicListHolder._alpha", "TopicListHolder._currentframe", "_visible", "_alpha" };
+				for (const auto path : kPaths) {
+					RE::GFxValue value;
+					const auto full = std::format("_root.DialogueMenu_mc.{}", path);
+					if (!menu->uiMovie->GetVariable(&value, full.c_str()) || value.IsUndefined()) {
+						continue;
+					}
+					if (value.IsNumber()) {
+						out += std::format(" {}={}", path, value.GetNumber());
+					} else if (value.IsBool()) {
+						out += std::format(" {}={}", path, value.GetBool());
+					} else if (value.IsString()) {
+						out += std::format(" {}='{}'", path, value.GetString());
+					} else {
+						out += std::format(" {}=(object)", path);
+					}
+				}
+			} else {
+				out += "; no dialogue movie";
+			}
+			return out;
+		}
+
+		// The menu's movie takes a pick only once bAllowProgress is true, and only the game's "voice ready" notice
+		// (then a 750 ms timer) sets it. Open on him with nothing being said and the flag still false, the notice
+		// never came: every click is dropped. The movie's own SetAllowProgress is called for it.
+		void AllowPicks(const char* a_when)
+		{
+			const auto topics = RE::MenuTopicManager::GetSingleton();
+			const auto ui = RE::UI::GetSingleton();
+			const auto menu = ui ? ui->GetMenu(RE::DialogueMenu::MENU_NAME) : nullptr;
+			if (!topics || topics->currentTopicInfo || topics->isGreetingPlayer || !menu || !menu->uiMovie) {
+				return;
+			}
+			RE::GFxValue allowed;
+			if (!menu->uiMovie->GetVariable(&allowed, "_root.DialogueMenu_mc.bAllowProgress") || !allowed.IsBool() || allowed.GetBool()) {
+				return;
+			}
+			const bool done = menu->uiMovie->Invoke("_root.DialogueMenu_mc.SetAllowProgress", nullptr, nullptr, 0);
+			logs::info("Commands: dialogue: {}: the menu was never told his voice was ready, so it took no picks; picks allowed ({})", a_when,
+				done ? "done" : "the call failed");
+		}
+
+		// The input that reaches the game while his dialogue is open: presses that arrive here and still pick nothing
+		// were swallowed by a menu; none arriving at all means the input stopped before the game's own listeners.
+		int g_pressKeyboard = 0;
+		int g_pressMouse = 0;
+		int g_pressGamepad = 0;
+		int g_mouseMoves = 0;
+		int g_pressLogged = 0;
+
+		class DialogueInputSink final : public RE::BSTEventSink<RE::InputEvent*>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_events, RE::BSTEventSource<RE::InputEvent*>*) override
+			{
+				if (!a_events || !g_dialogueOnHim) {
+					return RE::BSEventNotifyControl::kContinue;
+				}
+				for (auto event = *a_events; event; event = event->next) {
+					if (event->GetEventType() == RE::INPUT_EVENT_TYPE::kMouseMove) {
+						++g_mouseMoves;
+						continue;
+					}
+					const auto button = event->AsButtonEvent();
+					if (!button || !button->IsDown()) {
+						continue;
+					}
+					const auto device = button->GetDevice();
+					++(device == RE::INPUT_DEVICE::kKeyboard ? g_pressKeyboard : device == RE::INPUT_DEVICE::kMouse ? g_pressMouse : g_pressGamepad);
+					if (g_pressLogged < 6) {
+						// What the press changed, once the menu has had a moment to act on it.
+						std::thread([session = Bridge::Session()] {
+							std::this_thread::sleep_for(std::chrono::milliseconds(350));
+							SKSE::GetTaskInterface()->AddTask([session] {
+								if (session == Bridge::Session() && g_dialogueOnHim) {
+									logs::info("Commands: dialogue: after a press: {} | {}", TopicState(), DeepState());
+									if (!g_dialoguePicked && std::chrono::steady_clock::now() - g_dialogueOpened > std::chrono::milliseconds(1500)) {
+										AllowPicks("after a press");
+									}
+								}
+							});
+						}).detach();
+					}
+					if (g_pressLogged < 12) {
+						++g_pressLogged;
+						logs::info("Commands: dialogue: press seen: device {}, code {}, event '{}'", static_cast<int>(device), button->GetIDCode(),
+							button->QUserEvent().c_str());
+					}
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+		DialogueInputSink g_dialogueInputSink;
+
+		void DialogueOpened()
+		{
+			const auto handle = g_dog.get();
+			const auto dog = handle.get();
+			const auto topics = RE::MenuTopicManager::GetSingleton();
+			if (!dog || !topics) {
+				return;
+			}
+			const auto speaker = topics->speaker.get();
+			const auto last = topics->lastSpeaker.get();
+			if (speaker.get() != dog && !(speaker.get() == nullptr && last.get() == dog)) {
+				return;  // someone else's dialogue
+			}
+			g_dialogueOnHim = true;
+			g_dialoguePicked = false;
+			g_dialogueOpened = std::chrono::steady_clock::now();
+			g_pressKeyboard = g_pressMouse = g_pressGamepad = g_mouseMoves = g_pressLogged = 0;
+			bool driven = false;
+			bool noHeadTrack = false;
+			dog->GetGraphVariableBool("bAnimationDriven", driven);
+			dog->GetGraphVariableBool("bDisableHeadTrack", noHeadTrack);
+			const auto package = dog->GetCurrentPackage();
+			logs::info("Commands: dialogue opened on him: AI {}, nap {}, pose {}, downed {}, roam {}, run-off {}, combat {}, animation-driven {}, "
+					   "head track off {}, sit {}, package {:08X}, command state {}",
+				dog->IsAIEnabled() ? "on" : "OFF", Actions::NapOn(), Actions::PoseOn(), Actions::Downed(), Actions::Roaming(),
+				g_state.phase != Phase::kNone, dog->IsInCombat(), driven, noHeadTrack,
+				dog->AsActorState() ? static_cast<int>(dog->AsActorState()->GetSitSleepState()) : -1, package ? package->GetFormID() : 0,
+				CommandState(dog));
+			logs::info("Commands: dialogue: as it opens: {}", TopicState());
+			logs::info("Commands: dialogue: as it opens: {}", MenuState());
+			logs::info("Commands: dialogue: as it opens: {}", DeepState());
+			std::thread([session = Bridge::Session()] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+				SKSE::GetTaskInterface()->AddTask([session] {
+					if (session == Bridge::Session() && g_dialogueOnHim && !g_dialoguePicked) {
+						logs::info("Commands: dialogue: 1.5 s on: {}", DeepState());
+						AllowPicks("1.5 s on");
+					}
+				});
+			}).detach();
+			// Once more when the menu has settled: a greeting or a line of his that never ends shows here.
+			std::thread([session = Bridge::Session()] {
+				std::this_thread::sleep_for(std::chrono::seconds(3));
+				SKSE::GetTaskInterface()->AddTask([session] {
+					if (session == Bridge::Session() && g_dialogueOnHim && !g_dialoguePicked) {
+						logs::info("Commands: dialogue: 3 s on, still open: {}", TopicState());
+						logs::info("Commands: dialogue: 3 s on, still open: {}", MenuState());
+						logs::info("Commands: dialogue: 3 s on, still open: {}", DeepState());
+					}
+				});
+			}).detach();
+			if (Actions::NapOn() || !dog->IsAIEnabled()) {
+				logs::info("Commands: dialogue: he's woken so he can answer");
+				Actions::Wake("spoken to");
+				if (!dog->IsAIEnabled()) {
+					dog->EnableAI(true);
+					logs::info("Commands: dialogue: his AI was still off; switched on");
+				}
+			}
+		}
+
+		void DialogueClosed()
+		{
+			if (!g_dialogueOnHim) {
+				return;
+			}
+			g_dialogueOnHim = false;
+			logs::info("Commands: dialogue on him closed: line picked {}, presses seen: keyboard {}, mouse {}, gamepad {}, mouse moves {}",
+				g_dialoguePicked, g_pressKeyboard, g_pressMouse, g_pressGamepad, g_mouseMoves);
+			if (!g_dialoguePicked) {
+				logs::info("Commands: dialogue on him closed after {:.1f} s with none of his lines picked ({})",
+					std::chrono::duration<double>(std::chrono::steady_clock::now() - g_dialogueOpened).count(), TopicState());
+			}
+		}
+
+		class DialogueSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+			{
+				if (a_event && a_event->menuName == RE::DialogueMenu::MENU_NAME) {
+					SKSE::GetTaskInterface()->AddTask([opening = a_event->opening] { opening ? DialogueOpened() : DialogueClosed(); });
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+		DialogueSink g_dialogueSink;
+
 		// Game thread: the player picked one of the lines.
 		void Obey(Command a_command)
 		{
@@ -1491,6 +1858,7 @@ namespace Canine::RunOff
 				return;
 			}
 			g_lastCommand = now;
+			g_dialoguePicked = true;
 			const int state = CommandState(dog);
 			switch (a_command) {
 			case Command::kFeed:
@@ -1637,6 +2005,12 @@ namespace Canine::RunOff
 	{
 		if (const auto events = RE::ScriptEventSourceHolder::GetSingleton()) {
 			events->AddEventSink<RE::TESTopicInfoEvent>(&g_commandSink);
+		}
+		if (const auto ui = RE::UI::GetSingleton()) {
+			ui->AddEventSink<RE::MenuOpenCloseEvent>(&g_dialogueSink);
+			if (const auto input = RE::BSInputDeviceManager::GetSingleton()) {
+				input->AddEventSink<RE::InputEvent*>(&g_dialogueInputSink);
+			}
 		}
 	}
 
@@ -1796,6 +2170,9 @@ namespace Canine::RunOff
 	void ResetSession()
 	{
 		g_sessionDay = -1.0f;
+		g_atDoorDay = -1.0f;
+		g_wanderLogAt.reset();
+		g_wanderLogs = 0;
 		g_applied = false;
 		g_commandState = -1;
 		g_ballFindable = -1;

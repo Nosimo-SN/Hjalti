@@ -32,7 +32,14 @@ namespace Canine::Errand
 	//   errand lead     lead the player to that mark  errand cancel end the running errand
 	//   sphere where    log and show where it is      sphere place <hex>  put it into that reference's inventory
 	bool ApplyDebugSet(std::string_view a_text);
-	void ResetSession();            // a load ends any errand (result "load", sent on the next tick)
+
+	// The player's own fetch is kept in the save and carries on after a load (2026-12-20). An errand another mod asked for
+	// ends with the load (result "load", sent on the next tick), and what it left on him is cleared.
+	constexpr std::uint32_t kRecord = 'ERND';
+	void                    Save(SKSE::SerializationInterface* a_intfc);
+	void                    LoadRecord(SKSE::SerializationInterface* a_intfc, std::uint32_t a_version);
+	void                    Revert();
+	void                    ResetSession();
 
 	// --- C API (any thread: the requests queue work for the game thread) ---
 	bool          ApiGet(std::uint32_t a_ref, CDAPI_ErrandV1& a_out);

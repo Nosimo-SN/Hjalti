@@ -624,6 +624,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		Canine::RunOff::Save(a_intfc);
 		Canine::Stink::Save(a_intfc);
 		Canine::Sphere::Save(a_intfc);
+		Canine::Errand::Save(a_intfc);
 	});
 	serialization->SetLoadCallback([](SKSE::SerializationInterface* a_intfc) {
 		std::uint32_t type = 0, version = 0, length = 0;
@@ -638,6 +639,8 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 				Canine::Stink::LoadRecord(a_intfc, version);
 			} else if (type == Canine::Sphere::kRecord) {
 				Canine::Sphere::LoadRecord(a_intfc, version);
+			} else if (type == Canine::Errand::kRecord) {
+				Canine::Errand::LoadRecord(a_intfc, version);
 			}
 		}
 	});
@@ -649,6 +652,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		Canine::RunOff::Revert();
 		Canine::Stink::Revert();
 		Canine::Sphere::Revert();
+		Canine::Errand::Revert();
 	});
 
 	if (!SKSE::GetMessagingInterface()->RegisterListener(OnMessage)) {
