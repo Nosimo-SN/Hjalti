@@ -24,8 +24,10 @@ old mod folder. The DLL and SN_Dog.esp changed.
 
 ### Known issues
 
-- Not yet confirmed in game: picking his dialogue lines after the fix, run-offs inside inns, and the ball fetch
-  carrying on after a load.
+- Confirmed in game: the ball fetch through load doors, carrying on after a save and reload, and him being a
+  SeverActions companion again afterwards. Not yet confirmed: picking his dialogue lines after the fix, and run-offs
+  inside inns.
+- On a long fetch out of your sight he can be back sooner than the distance suggests.
 - The known issues under 0.26.42 and earlier still apply.
 
 ## 0.26.42 (pre-release, 2026-12-15)
