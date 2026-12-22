@@ -12,7 +12,7 @@ Writes dist/Hjalti_CanineDrives_<version>.zip, the version taken from the layer'
   SKSE/Plugins/SkyrimNet/external/nosimo.canine_drives/...      (the SkyrimNet layer)
   README.txt                                                     (from dist/README-release.txt)
 Left out: the "Barks ..." OAR submods (plain copies of vanilla Bethesda clips), .pdb, meta.ini, ESP backups, and any
-layer prompt that is a local override of another mod's prompt (listed in SKIP, or marked TEMPORARY). Every file is
+layer prompt that is a local override of another mod's prompt (marked TEMPORARY). Every file is
 read back and compared.
 """
 import hashlib
@@ -28,8 +28,7 @@ version = json.loads((layer / "manifest.json").read_text(encoding="utf-8"))["ver
 readme = root / "dist/README-release.txt"
 out = root / "dist" / f"Hjalti_CanineDrives_{version}.zip"
 
-# Local copies of other mods' prompts with the user's own tweaks: they'd override a player's own copies.
-SKIP = {"0005_sexlab_variables.prompt", "0401_appearance_body_shape.prompt", "0501_exposure.prompt"}
+# Any prompt carrying this marker stays out of the zip.
 TEMPORARY = "TEMPORARY - REMOVE BEFORE PUBLISHING"
 OAR = "OpenAnimationReplacer"
 # OAR submods that only hold vanilla clips (copied, or with their sound markers moved): not ours to redistribute.
@@ -85,7 +84,7 @@ for f in layer.rglob("*"):
     if not f.is_file():
         continue
     rel = f.relative_to(layer).as_posix()
-    if f.name in SKIP or (f.suffix == ".prompt" and TEMPORARY in f.read_text(encoding="utf-8", errors="ignore")):
+    if f.suffix == ".prompt" and TEMPORARY in f.read_text(encoding="utf-8", errors="ignore"):
         print(f"left out (local override): {rel}")
         continue
     entries["SKSE/Plugins/SkyrimNet/external/nosimo.canine_drives/" + rel] = f
